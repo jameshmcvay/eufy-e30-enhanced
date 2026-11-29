@@ -1,0 +1,9 @@
+Guarded RAM patches that stop baize_eufy installing firmware (patch.sh, as for image/patch).
+
+silent-check  0x4a82b4  OTA_SlientUpgradeHandle: the branch after EufyOta_CheckUpdate is taken always, so the
+                        nightly check ends on its own "latest version no need upgrade" path whatever the server says.
+no-flash      0x4a6f08  OTA_ImgDownloadSuccessHnadle: the "param is null" exit is taken always, so
+                        `baize_upgrade &`, the only launch of the flasher in the app, is never reached.
+
+Each replaces one conditional branch with an unconditional one to a path the app already has.
+Addresses are for baize_eufy 1.2.2.2 (MD5 76e4da8eab9d91a55aae1221a90f668e).

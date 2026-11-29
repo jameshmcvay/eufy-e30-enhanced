@@ -1,0 +1,2 @@
+silent-check 0x4a82b4 6a004014
+no-flash 0x4a6f08 69008010

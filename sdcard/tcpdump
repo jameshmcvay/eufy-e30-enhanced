@@ -1,0 +1,59 @@
+#!/bin/sh
+d=/media/mmcblk0p1/e30
+# Extras are opt-in. Each runs once per arming: its NAME-once file is removed
+# before it starts, so a boot that goes wrong is followed by a boot without it.
+#   flight, kpatch,    put back after 90 healthy seconds when NAME-keep exists
+#   jflush, patch, rtsp
+#   uhd, audio, rec,   run in that order by boot/sequence.sh, which puts them
+#   events             back only after ten healthy minutes
+# SSH comes first and has no switch.
+#
+# The app runs this once, 2 s after its Wi-Fi task starts. If the card is not
+# mounted by then (a slow mount after a power cut), nothing runs that boot.
+# A flashed image with /system/e30 starts all of this itself (image/appfs/start.sh).
+[ -d /system/e30 ] && exit 0
+if [ -f "$d/start-ssh.sh" ]; then
+    # Run the loop from RAM so nothing keeps a file open on the card.
+    cp "$d/start-ssh.sh" /tmp/e30-start-ssh.sh && (sh /tmp/e30-start-ssh.sh "$d" >> /tmp/e30-ssh.log 2>&1 &)
+fi
+read up idle < /proc/uptime && echo "hook at $up s" >> /tmp/e30-hook.log
+quick=; steps=
+armed() { [ -f "$d/$1-once" ] && [ -e "$d/$2" ] && rm -f "$d/$1-once"; }
+armed flight flight/e30_flight && do_flight=1 && quick="$quick flight"
+armed kpatch kpatch/e30_kpatch && do_kpatch=1 && quick="$quick kpatch"
+armed jflush jflush/e30_jflush && do_jflush=1 && quick="$quick jflush"
+armed patch patch/patch.sh && do_patch=1 && quick="$quick patch"
+armed rtsp start-rtsp.sh && do_rtsp=1 && quick="$quick rtsp"
+armed uhd uhd/uhd.sh && steps="$steps uhd"
+armed audio audiopipe/load.sh && steps="$steps audio"
+armed rec start-rec.sh && steps="$steps rec"
+armed events start-events.sh && steps="$steps events"
+sync
+if [ -n "$do_flight" ]; then         # early, while the kernel log still holds the boot
+    cp "$d/flight/e30_flight" /tmp/e30_flight && (/tmp/e30_flight --out "$d/flight" > /dev/null 2>&1 &)
+fi
+if [ -n "$do_kpatch" ]; then         # kernel, in RAM: give the 64 MB reserve back instead of killing the app
+    cp "$d/kpatch/e30_kpatch" /tmp/e30_kpatch && /tmp/e30_kpatch apply > /tmp/e30-kpatch.log 2>&1
+fi
+if [ -n "$do_jflush" ]; then         # keeps the journal short, so an unclean reset still mounts in time
+    cp "$d/jflush/e30_jflush" /tmp/e30_jflush && (/tmp/e30_jflush --every-s 300 >> /tmp/e30-jflush.log 2>&1 &)
+fi
+if [ -n "$do_patch" ]; then          # it must land before the HomeKit buffers exist (about 20 s)
+    mkdir -p /tmp/e30-patch && cp "$d"/patch/* /tmp/e30-patch/ &&
+        sh /tmp/e30-patch/patch.sh /tmp/e30-patch > /tmp/e30-patch.log 2>&1
+fi
+if [ -n "$do_rtsp" ]; then
+    cp "$d/start-rtsp.sh" /tmp/e30-start-rtsp.sh &&
+        (sh /tmp/e30-start-rtsp.sh "$d" >> /tmp/e30-rtsp.log 2>&1 &)
+fi
+if [ -n "$steps" ] && [ -f "$d/boot/sequence.sh" ]; then
+    cp "$d/boot/sequence.sh" /tmp/e30-sequence.sh &&
+        (sh /tmp/e30-sequence.sh "$d" $steps > /tmp/e30-sequence.log 2>&1 &)
+fi
+if [ -n "$quick" ]; then
+    (p=$(pidof baize_eufy); sleep 90
+     if [ "$(pidof baize_eufy)" = "$p" ] && ip -4 addr show dev wlan0 | grep -q inet; then
+         for n in $quick; do [ -f "$d/$n-keep" ] && : > "$d/$n-once"; done
+     fi) > /dev/null 2>&1 &
+fi
+exit 0
