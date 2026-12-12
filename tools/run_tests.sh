@@ -20,7 +20,7 @@ run() {
     if out=$(nice -n 19 "$@" 2>&1); then echo "ok    $name ($(echo "$out" | grep -c '^PASS') checks)"
     else echo "FAIL  $name"; echo "$out" | grep -v '^PASS' | sed 's/^/      /' | tail -n 15; fail=1; fi
 }
-for t in e30ctl start; do run test_$t.py "$py" tools/test_$t.py; done
+for t in e30ctl baize_calls start install camera_shell onvif; do run test_$t.py "$py" tools/test_$t.py; done
 if "$py" tools/vendor_bin.py > /dev/null 2>&1; then for t in patches audiotap; do run test_$t.py "$py" tools/test_$t.py; done
 else echo "skip  test_patches.py, test_audiotap.py (no stock app: needs vendor/ or the flash backup)"; fi
 run test_flight.py "$py" tools/test_flight.py "$h/e30_flight"

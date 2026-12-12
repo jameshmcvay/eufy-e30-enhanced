@@ -9,6 +9,11 @@ public issue for it.
 - Root SSH on port 2222 of the camera's network address, by key only. The
   server is built without password login or forwarding.
 - RTSP on port 8554, behind a username and a random password.
+- ONVIF motion events on port 8081, only if you switch them on with
+  `./e30ctl onvif`. It is plain HTTP for your own network: every call needs
+  the RTSP username and password as a WS-Security digest, and the service
+  listens only on a private network address. It reports motion and takes
+  no commands that change the camera.
 - HomeKit, as the stock app provides it.
 
 ## Known and accepted

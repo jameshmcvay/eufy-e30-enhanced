@@ -7,7 +7,7 @@ program they would start is a script that records its arguments; pidof, impdbg, 
 and ip are fakes. busybox on the camera is the real shell (tools/test_start_camera.sh);
 this checks the logic. Nothing here touches a camera.
 """
-import hashlib, os, shutil, subprocess, sys, tempfile, time
+import hashlib, os, shutil, signal, subprocess, sys, tempfile, time
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
@@ -22,8 +22,9 @@ def script(path, body):
 
 def setup(uptime='8.25', settings=None, data=True, card=True, credentials=True):
     """A temp tree: sys (the image's folder), data (/data/e30), card (the SD card's root), ram (/tmp), bin (fakes)."""
-    t = Path(tempfile.mkdtemp(prefix='e30s-', dir='/tmp')); calls = t / 'calls'; s = t / 'sys'; s.mkdir()
+    t = Path(tempfile.mkdtemp(prefix='e30s-', dir=os.environ.get('TMPDIR', '/tmp'))); calls = t / 'calls'; s = t / 'sys'; s.mkdir()
     for n in REAL: shutil.copy(Path(os.environ.get('E30_TEST_SRC', REPO / 'image/appfs')) / n, s / n)      # E30_TEST_SRC: a deliberately broken copy
+    (s / 'hk3').mkdir(); shutil.copy(REPO / 'image/hk3/prepare.sh', s / 'hk3/prepare.sh')
     for rel, name in FAKES.items():     # restart-after-NAME makes that fake change the app's process ID, as a restart would
         script(s / rel, f'echo "{name} $*" >> {calls}\n[ -f {t}/restart-after-{name} ] && echo 777 > {t}/pid\ntrue\n')
     script(s / 'audiopipe/load.sh', f'echo "audio $*" >> {calls}\n[ -f {t}/restart-after-audio ] && echo 777 > {t}/pid\n'      # as the real loader does
@@ -31,9 +32,11 @@ def setup(uptime='8.25', settings=None, data=True, card=True, credentials=True):
            f'echo "the live view closed"; fi\nwhile [ -f {t}/audio-hang ]; do sleep 0.1; done\n[ ! -f {t}/audio-fail ]\n')
     script(s / 'patch/patch.sh', f'echo "patch $*" >> {calls}\n'
            f'case "$*" in *--verify*) [ ! -f {t}/verify-fail ] ;; *updater*) true ;; *recstop*) true ;; *) [ ! -f {t}/patch-fail ] ;; esac\n')
-    script(s / 'uhd/uhd.sh', f'echo "uhd $*" >> {calls}\n[ ! -f {t}/uhd-fail ]\n')
+    script(s / 'uhd/uhd.sh', f'echo "uhd $*" >> {calls}\n'
+           f'[ -f {t}/uhd-unpaired ] && echo "HomeKit is not paired: channel 0 stays as the app runs it until a paired boot"\n[ ! -f {t}/uhd-fail ]\n')
     script(s / 'start-rec.sh', f'echo "rec $*" >> {calls}\necho "e30_rec: {t}/clip.mp4  H.265 3840x2160 + AAC-LC"\n'
-           f'(i=0; while [ $i -lt 40 ] && [ ! -f {t}/clip-stall ]; do echo data >> {t}/clip.mp4; sleep 0.1; i=$((i + 1)); done) &\n')
+           f'(i=0; while [ $i -lt 400 ] && [ ! -f {t}/clip-stall ]; do '
+           f'case "$(cat {t}/ram/e30/status)" in confirmed*|unhealthy*) break ;; esac; echo data >> {t}/clip.mp4; sleep 0.1; i=$((i + 1)); done) &\n')
     (s / 'recstop').mkdir(); (s / 'updater').mkdir()
     files = sorted(p for p in s.rglob('*') if p.is_file())
     (s / 'manifest.md5').write_text(''.join(f'{hashlib.md5(p.read_bytes()).hexdigest()}  {p.relative_to(s)}\n' for p in files))
@@ -49,14 +52,20 @@ def setup(uptime='8.25', settings=None, data=True, card=True, credentials=True):
     (t / 'enc').write_text('\tCHANNEL 0    3840x 2160     START H265 tf:9 df:3 encdur:6,Fps:20.00,Bitrate:509.87\n'
                            '\tCHANNEL 1    1920x 1080     START H264 tf:9 df:0 encdur:6,Fps:20.00,Bitrate:226.43\n')
     b = t / 'bin'
+    script(b / 'sync', 'exit 0\n')
     script(b / 'pidof', f'case $1 in baize_eufy) cat {t}/pid ;; e30_rtspd) [ ! -f {t}/rtsp-down ] && echo 900 ;; '
-                        f'e30_motion) [ ! -f {t}/motion-down ] && echo 901 ;; *) exit 1 ;; esac\n')
+                        f'e30_motion) [ ! -f {t}/motion-down ] && echo 901 ;; hk3tx) [ -f {t}/hk3tx-up ] && echo 902 ;; '
+                        f'homekit) echo 903 ;; record_eufy) echo 904 ;; *) exit 1 ;; esac\n')
+    (t / 'proc/904').mkdir(parents=True); (t / 'proc/904/maps').write_text('720ba000-722c8000 rw-s 00000000 00:04 163845 /SYSV5555888f (deleted)\n')
+    (t / 'proc/902').mkdir(parents=True); (t / 'proc/902/maps').write_text('76ebe000-770cc000 rw-s 00000000 00:04 163845 /SYSV5555888f (deleted)\n')
+    (t / 'proc/903').mkdir(parents=True); (t / 'proc/903/maps').write_text('00400000-00677000 r-xp 00000000 1f:03 1 /system/bin/homekit\n')
     script(b / 'impdbg', f'cat {t}/enc\n')
     script(b / 'netstat', f'[ -f {t}/rtsp-down ] || echo "tcp 0 0 192.0.2.7:8554 0.0.0.0:* LISTEN"\n')
     script(b / 'ip', f'[ -f {t}/wifi-down ] || echo "    inet 192.0.2.7/24 scope global wlan0"\n')
     env = dict(os.environ, E30_PATH=f'{b}:/usr/bin:/bin:/sbin:/usr/sbin', E30_SYS=str(s), E30_DATA=str(t / 'data'), E30_CARDROOT=str(t / 'card'),
                E30_MOUNTS=str(t / 'mounts'), E30_UPTIME=str(t / 'uptime'), E30_RAM=str(t / 'ram'), E30_BOOT_ID=str(t / 'boot_id'),
-               E30_SEQUENCE_AT='0', E30_STEP_GAP='0', E30_SETTLE_S='0', E30_CONFIRM_AT='0', E30_GROW_S='1', E30_AUDIO_POLLS='10', E30_AUDIO_GRACE='1')
+               E30_SEQUENCE_AT='0', E30_STEP_GAP='0', E30_SETTLE_S='0', E30_CONFIRM_AT='0', E30_GROW_S='1', E30_AUDIO_POLLS='10', E30_AUDIO_GRACE='1',
+               E30_HK3_RUN=str(t / 'hk3run'), E30_PROC=str(t / 'proc'))
     return t, env, state
 
 
@@ -131,6 +140,42 @@ def main():
     t, state, out, c, st = run(pre=lambda t, s: (s / 'boot-failed').write_text('three boots in a row were not confirmed\n'))
     check('a latched refusal holds on later boots', c == [] and st.startswith('refused: three boots') and (state / 'boot-failed').exists())
 
+    def unpaired(t, s):
+        (t / 'uhd-unpaired').touch(); (t / 'enc').write_text('\tCHANNEL 0    1920x 1080     START H265 tf:9,Fps:15.00,Bitrate:1.0\n')
+    t, state, out, c, st = run(pre=unpaired)
+    check('HomeKit not paired: channel 0 stays 1080p and the boot is still confirmed, with a note',
+          st.startswith('confirmed') and 'HomeKit is not paired' in st and not (state / 'boot-pending').exists())
+
+    def hk3(up, loaded):
+        def pre(t, s):
+            (t / 'hk3run').mkdir(); (t / 'hk3run/sender.pid').write_text('902\n')
+            if up:
+                (t / 'hk3tx-up').touch()
+                with (t / 'proc/902/maps').open('a') as f: f.write('/SYSV5555888e (deleted)\n')
+            if loaded: (t / 'proc/903/maps').write_text('/SYSV5555888d (deleted)\n/SYSV5555888e (deleted)\n77f00000-77f05000 r-xp 00000000 00:0d 7 /run/e30-hk3/hk3.so\n')
+        return pre
+    t, state, out, c, st = run(pre=hk3(True, True))
+    check('4K HomeKit: hk3tx running and hk3.so in homekit: confirmed', st == 'confirmed')
+    t, state, out, c, st = run(pre=hk3(False, True))
+    check('4K HomeKit: hk3tx not running is unhealthy', st == 'unhealthy: 4K HomeKit: hk3tx is not running')
+    t, state, out, c, st = run(pre=hk3(True, False))
+    check('4K HomeKit: homekit without hk3.so is unhealthy', st == 'unhealthy: 4K HomeKit: homekit is running without hk3.so')
+    def other(t, s): hk3(True, True)(t, s); (t / 'proc/902/maps').write_text('770cc000-772da000 rw-s 00000000 00:04 98307 /SYSV5555888d (deleted)\n')
+    t, state, out, c, st = run(pre=other)
+    check('4K HomeKit: hk3tx on another buffer than the recorder\'s is unhealthy', st == "unhealthy: 4K HomeKit: hk3tx is not reading the recorder's buffer")
+    def video_only(t, s):
+        hk3(True, True)(t, s)
+        (t / 'proc/902/maps').write_text('/SYSV5555888f (deleted)\n')
+    t, state, out, c, st = run(pre=video_only)
+    check('4K HomeKit needs audio on the same sender', st == 'unhealthy: 4K HomeKit: hk3tx is not reading HomeKit audio')
+    t, state, out, c, st = run(settings='updater=blocked\n')
+    check('requested updater block checked even when omitted from started', st == 'unhealthy: the updater block is not in place')
+    def probe(t, s):                                             # a second hk3tx, as a test run by hand makes one
+        hk3(True, True)(t, s); (t / 'proc/905').mkdir(); (t / 'proc/905/maps').write_text('00400000-004a5000 r-xp 00000000 00:0d 9 /run/e30-hk3/hk3tx\n')
+        script(t / 'bin/pidof', (t / 'bin/pidof').read_text().replace('echo 902 ;;', 'echo 905 902 ;;'))
+    t, state, out, c, st = run(pre=probe)
+    check('4K HomeKit: a second hk3tx run by hand does not make the boot unhealthy', st == 'confirmed')
+
     def low(t, s): (t / 'enc').write_text('\tCHANNEL 0    1920x 1080     START H264 tf:9,Fps:24.00,Bitrate:1.0\n')
     t, state, out, c, st = run(pre=low)
     check('the encoder not at 4K HEVC: unhealthy, verdict saved, marker kept for the next boot to count',
@@ -176,7 +221,7 @@ def main():
           and not list((t / 'card').iterdir()))
 
     # cloud.sh: the hosts file it would mount, and only when the setting asks for it
-    t = Path(tempfile.mkdtemp(prefix='e30c-', dir='/tmp')); (t / 'hosts').write_text('127.0.0.1\tlocalhost\n'); (t / 'mounts').write_text('rootfs / rootfs rw 0 0\n')
+    t = Path(tempfile.mkdtemp(prefix='e30c-', dir=os.environ.get('TMPDIR', '/tmp'))); (t / 'hosts').write_text('127.0.0.1\tlocalhost\n'); (t / 'mounts').write_text('rootfs / rootfs rw 0 0\n')
     script(t / 'mount', f'echo "$*" > {t}/mount-call\n')
     def cloud(settings):
         (t / 'settings').write_text(settings); (t / 'e30-hosts').unlink(missing_ok=True)
@@ -196,10 +241,87 @@ def main():
     r, made = cloud('cloud=blocked\n')
     check('cloud block: not mounted twice', not (t / 'mount-call').exists())
 
+    # 4K HomeKit: prepare.sh, run by app_init.sh before guard, prints the library or nothing
+    def prepare(settings, homekit_ok=True, manifest_ok=True, failed=False, fdk=None, recorder=True, pending=False, duplicate=False):
+        t = Path(tempfile.mkdtemp(prefix='e30h-', dir=os.environ.get('TMPDIR', '/tmp'))); sys_ = t / 'sys'; b = t / 'bin'
+        (sys_ / 'hk3').mkdir(parents=True); shutil.copy(REPO / 'image/hk3/prepare.sh', sys_ / 'hk3/prepare.sh')
+        (sys_ / 'hk3/hk3.so').write_bytes(b'library'); script(sys_ / 'hk3/hk3tx', f'echo "hk3tx $*" >> {t}/calls\nsleep 30\n')
+        sums = {f: hashlib.md5((sys_ / f).read_bytes()).hexdigest() for f in ('hk3/hk3.so', 'hk3/hk3tx')}
+        if not manifest_ok: sums['hk3/hk3tx'] = '0' * 32
+        if fdk:                                                  # an image with a lean hk3tx carries its helper too
+            (sys_ / 'hk3/hk3fdk').write_bytes(b'helper')
+            sums['hk3/hk3fdk'] = hashlib.md5(b'helper').hexdigest() if fdk == 'ok' else '0' * 32
+        (sys_ / 'manifest.md5').write_text(''.join(f'{v}  {k}\n' for k, v in sums.items()))
+        (t / 'data').mkdir(); (t / 'data/settings').write_text(settings)
+        if pending:
+            (t / 'data/boot-pending').touch(); (t / 'data/boot-retries').write_text('2\n')
+        if failed: (t / 'data/boot-failed').write_text('three boots\n')
+        (t / 'homekit').write_bytes(b'homekit')
+        script(b / 'md5sum', 'for f; do echo "$(md5 -q "$f")  $f"; done\n')
+        script(b / 'pidof', f'case $1 in record_eufy) [ -f {t}/recorder-up ] && echo 910 ;; homekit) echo 911 ;; *) exit 1 ;; esac\n')
+        for pid, segs in (('910', ['5555888f']), ('911', ['5555888e', '5555888d'])):      # a boot where homekit asked first
+            (t / 'proc' / pid).mkdir(parents=True)
+            (t / 'proc' / pid / 'maps').write_text(''.join(f'6850{i}000-6870{i}000 rw-s 00000000 00:04 1 /SYSV{k} (deleted)\n' for i, k in enumerate(segs if not duplicate else segs[:1] * 2)))
+        if recorder: (t / 'recorder-up').touch()
+        env = dict(os.environ, E30_HK3_PATH=f'{b}:/usr/bin:/bin:/usr/sbin:/sbin', E30_HK3_STATE=str(t / 'data'), E30_HK3_SYS=str(sys_), E30_HK3_PROC=str(t / 'proc'),
+                   E30_HK3_RUN=str(t / 'run'), E30_HK3_TMP=str(t / 'tmp'), E30_HK3_HOMEKIT=str(t / 'homekit'),
+                   E30_HK3_HOMEKIT_MD5=hashlib.md5(b'homekit').hexdigest() if homekit_ok else '0' * 32)
+        began = time.time()
+        r = subprocess.Popen(['sh', str(sys_ / 'hk3/prepare.sh')], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+        out, err = r.communicate(timeout=10)
+        took = time.time() - began
+        polls = 100 if out.strip() and recorder and not duplicate else 25
+        for _ in range(polls):                                   # the stand-in writes calls after the supervisor forks it
+            time.sleep(0.1)
+            if (t / 'calls').exists(): break
+        calls = (t / 'calls').read_text() if (t / 'calls').exists() else ''
+        try: os.killpg(r.pid, signal.SIGTERM)
+        except ProcessLookupError: pass
+        return t, out.strip(), err, calls, took
+    t, out, err, calls, took = prepare('rtsp=on\n')
+    check('4K HomeKit: stock unless saved, nothing printed, nothing started', out == '' and calls == '' and not (t / 'run').exists())
+    t, out, err, calls, took = prepare('homekit=4k\n')
+    check('4K HomeKit: on request it prints the library, copies both files, sets the flags and starts hk3tx, and returns at once',
+          out == f'{t}/run/hk3.so' and (t / 'run/hk3.so').read_bytes() == b'library' and (t / 'run/hk3tx').exists()
+          and (t / 'tmp/hk3-eld').exists() and (t / 'tmp/hk3-rec4k').exists() and 'hk3tx' in calls and took < 3)
+    spoke = (t / 'tmp/hk3-talk-play').exists()
+    t, out, err, calls, took = prepare('homekit=4k\ntalk=off\n')
+    check('4K HomeKit: Talk plays through the speaker unless it is saved as off',
+          spoke and out == f'{t}/run/hk3.so' and not (t / 'tmp/hk3-talk-play').exists())
+    check("4K HomeKit: hk3tx is given this boot's buffers, the recorder's for video and the later of homekit's for sound",
+          'hk3tx --key 0x5555888f --audio-key 0x5555888e\n' in calls)
+    t, out, err, calls, took = prepare('homekit=4k\n', recorder=False)
+    check('4K HomeKit: hk3tx waits until the recorder has its buffer', out == f'{t}/run/hk3.so' and calls == '')
+    t, out, err, calls, took = prepare('homekit=4k\n', pending=True)
+    check('threshold boot starts stock before the marker is latched', not out and not calls and not (t / 'run').exists())
+    t, out, err, calls, took = prepare('homekit=4k\n', duplicate=True)
+    check('sender waits for two distinct HomeKit mappings', out and not calls)
+    t, out, err, calls, took = prepare('homekit=4k\n', failed=True)
+    check('4K HomeKit: a refused image starts HomeKit stock', out == '' and calls == '' and 'refused' in err)
+    t, out, err, calls, took = prepare('homekit=4k\n', manifest_ok=False)
+    check('4K HomeKit: a file that does not match the manifest starts HomeKit stock', out == '' and calls == '' and 'manifest' in err)
+    t, out, err, calls, took = prepare('homekit=4k\n', fdk='ok')
+    check('4K HomeKit: a helper named in the manifest is copied beside hk3tx and can be run',
+          out == f'{t}/run/hk3.so' and (t / 'run/hk3fdk').read_bytes() == b'helper' and os.access(t / 'run/hk3fdk', os.X_OK) and 'hk3tx' in calls)
+    t, out, err, calls, took = prepare('homekit=4k\n', fdk='bad')
+    check('4K HomeKit: a helper that does not match the manifest starts HomeKit stock', out == '' and calls == '' and 'hk3/hk3fdk does not match' in err)
+    t, out, err, calls, took = prepare('homekit=4k\n')
+    check('4K HomeKit: without a helper in the manifest none is looked for', out == f'{t}/run/hk3.so' and not (t / 'run/hk3fdk').exists())
+    link = t / 'tmp/hk3/switches'
+    made = link.is_symlink() and os.readlink(link) == f'{t}/data/hk3-switches' and not link.exists()
+    if made: link.write_bytes(b'\x00\x01\x01\x01')              # as hk3.so writes it: created through the link
+    check('4K HomeKit: the on and off switches are a link into the state folder, so a reboot keeps them',
+          made and (t / 'data/hk3-switches').read_bytes() == b'\x00\x01\x01\x01')
+    motion = t / 'tmp/hk3/motion-enabled'
+    check('4K HomeKit: motion has a separate link and preparation leaves the preference absent',
+          motion.is_symlink() and os.readlink(motion) == f'{t}/data/hk3-motion-enabled' and not motion.exists())
+    t, out, err, calls, took = prepare('homekit=4k\n', homekit_ok=False)
+    check('4K HomeKit: another homekit build starts stock', out == '' and calls == '' and 'not the homekit' in err)
+
     r = [subprocess.run(['sh', '-n', str(REPO / f)], capture_output=True).returncode for f in
          ('image/appfs/start.sh', 'image/appfs/sequence.sh', 'image/appfs/health.sh', 'image/appfs/cloud.sh', 'sdcard/tcpdump', 'image/patch/patch.sh',
-          'image/uhd/uhd.sh')]
-    check('the scripts parse', r == [0] * 7)
+          'image/uhd/uhd.sh', 'image/hk3/prepare.sh')]
+    check('the scripts parse', r == [0] * 8)
     print('ALL PASS' if ok else 'SOME FAILED')
     return 0 if ok else 1
 

@@ -9,7 +9,7 @@ minimal ARP/IPv4/TCP/telnet client on top. Needs pyusb. Usage:
     e30_usb_shell.py --push tool.bin /tmp/tool.bin      # host to camera, MD5-checked
     ssh -o ProxyCommand='python e30_usb_shell.py --connect 2222' root@e30   # real ssh over the USB link
 """
-import argparse, os, random, struct, sys, time
+import argparse, os, random, re, struct, sys, tempfile, time
 import usb.core, usb.util
 
 VID, PID = 0x0502, 0x3235
@@ -206,34 +206,41 @@ def run(command, timeout):
         while time.time() < deadline:
             tn.feed()
             body = tn.text.split((tag + 'BEGIN').encode() + b'\r\n')
-            if len(body) > 1 and end_re in body[-1].replace(end_re + b'BEGIN', b''):
+            if len(body) > 1 and re.search(end_re + rb'\d+\r?\n', body[-1]):
                 out, _, status = body[-1].rpartition(end_re)
                 sys.stdout.write(out.replace(b'\r\n', b'\n').decode('utf-8', 'replace'))
-                return int(status.strip().split()[0] or b'0') if status.strip() else 0
+                return int(status.splitlines()[0])
             if tcp.closed: break
         raise SystemExit('Command did not finish: ' + tn.text[-300:].decode('latin1'))
     finally:
         tcp.close(); usb.util.dispose_resources(tcp.link.dev)
 
 
-def fetch(remote, local, port=9000):
+def fetch(remote, local, port=9000, expected_size=None, expected_md5=None):
     """Copy one remote file or device to the host through a one-shot nc listener, then compare MD5s."""
     import hashlib, io, contextlib
+    if os.path.lexists(local): raise SystemExit(f'{local} already exists. Keep the existing copy.')
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
-        run("(nc -l -p %d < %s >/dev/null 2>&1 &); md5sum %s" % (port, remote, remote), 120)
+        rc = run("(nc -l -p %d < %s >/dev/null 2>&1 &); md5sum %s" % (port, remote, remote), 120)
+    if rc or not buf.getvalue().split(): raise SystemExit('Could not read the camera hash.')
     want = buf.getvalue().split()[0]
-    tcp = Tcp(Rndis(), port); digest = hashlib.md5(); size = 0; idle = time.time()
-    with open(local, 'wb') as out:
-        while not tcp.closed and time.time() - idle < 20:
-            tcp.pump(200)
-            if tcp.inbuf:
-                chunk, tcp.inbuf = tcp.inbuf, b''
-                out.write(chunk); digest.update(chunk); size += len(chunk); idle = time.time()
-    tcp.close(); usb.util.dispose_resources(tcp.link.dev)
-    ok = digest.hexdigest() == want
-    print('%s -> %s: %d bytes, md5 %s, %s' % (remote, local, size, digest.hexdigest(), 'matches camera' if ok else 'MISMATCH (camera %s)' % want))
-    return 0 if ok else 1
+    with tempfile.NamedTemporaryFile(dir=os.path.dirname(os.path.abspath(local))) as out:
+        tcp = Tcp(Rndis(), port); digest = hashlib.md5(); size = 0; idle = time.time()
+        try:
+            while not tcp.closed and time.time() - idle < 20:
+                tcp.pump(200)
+                if tcp.inbuf:
+                    chunk, tcp.inbuf = tcp.inbuf, b''
+                    out.write(chunk); digest.update(chunk); size += len(chunk); idle = time.time()
+        finally:
+            tcp.close(); usb.util.dispose_resources(tcp.link.dev)
+        if digest.hexdigest() != want or (expected_md5 is not None and want != expected_md5) or (expected_size is not None and size != expected_size):
+            raise SystemExit(f'{remote}: hash or size mismatch after {size} bytes.')
+        out.flush(); os.fsync(out.fileno())
+        os.link(out.name, local)
+    print(f'{remote} -> {local}: {size} bytes, md5 {want}, matches camera')
+    return 0
 
 
 def push(local, remote, port=9001):
@@ -272,7 +279,9 @@ def connect(port):
 if __name__ == '__main__':
     p = argparse.ArgumentParser(); p.add_argument('command', nargs='?'); p.add_argument('--timeout', type=float, default=30)
     p.add_argument('--fetch', nargs=2, metavar=('REMOTE', 'LOCAL'))
+    p.add_argument('--expect-md5', help='required source hash for --fetch')
+    p.add_argument('--expect-size', type=int, help='required byte count for --fetch')
     p.add_argument('--push', nargs=2, metavar=('LOCAL', 'REMOTE'))
     p.add_argument('--connect', type=int, metavar='PORT')
     a = p.parse_args()
-    sys.exit(connect(a.connect) if a.connect else fetch(*a.fetch) if a.fetch else push(*a.push) if a.push else run(a.command, a.timeout))
+    sys.exit(connect(a.connect) if a.connect else fetch(*a.fetch, expected_size=a.expect_size, expected_md5=a.expect_md5) if a.fetch else push(*a.push) if a.push else run(a.command, a.timeout))

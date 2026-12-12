@@ -6,45 +6,12 @@
 # The camera side runs detached from RAM tools only. rec_data reads abababab 00000000
 # while appfs is written, so a reset in between boots recovery. A failed write or
 # check puts the stock appfs back; if that fails too, recovery is left armed.
-B=$HOME/.local/state/eufy-e30
 if [ "$(uname -s)" = Darwin ]; then
     cd "$(dirname "$0")/.." || exit 1
-    # The backup taken before any change: $E30_BACKUP, else $B/backup, else the oldest $B/flash-backup-*.
-    K=${E30_BACKUP:-$(ls -d "$B/backup" "$B"/flash-backup-* 2>/dev/null | sed -n 1p)}
-    [ -f "$K/mtd3-appfs.bin" ] && [ -f "$K/mtd8-rec_data.bin" ] || { echo "no flash backup in ${K:-$B/backup}"; exit 2; }
-    write=; img=$B/build/appfs-e30.img
-    for a; do case $a in --write) write=--write ;; --stock) img=$K/mtd3-appfs.bin ;;
-        *) echo "unknown option $a"; exit 2 ;; esac; done
-    stock=$K/mtd3-appfs.bin; rec=$K/mtd8-rec_data.bin
-    x=$(mktemp -d); trap 'rm -rf "$x"' EXIT
-    python3 -c "import sys; b=bytearray(open(sys.argv[1],'rb').read()); assert b[:8]==bytes.fromhex('ababababcdcdcdcd'); \
-b[4:8]=bytes(4); open(sys.argv[2],'wb').write(b)" "$rec" "$x/recdata-enter.bin" || exit 1
-    m() { md5 -q "$1"; }
-    tools/ssh.sh 'mkdir -p /media/mmcblk0p1/e30/flash' || exit 1
-    for pair in "$img:image.bin" "$stock:stock.bin" "$rec:recdata-normal.bin" "$x/recdata-enter.bin:recdata-enter.bin"; do
-        src=${pair%%:*}; dst=${pair##*:}
-        [ "$(tools/ssh.sh "md5sum /media/mmcblk0p1/e30/flash/$dst 2>/dev/null" | sed 's/ .*//')" = "$(m "$src")" ] && continue
-        echo "copying $dst"; tools/ssh.sh "cat > /media/mmcblk0p1/e30/flash/$dst.part && mv /media/mmcblk0p1/e30/flash/$dst.part /media/mmcblk0p1/e30/flash/$dst" < "$src" || exit 1
-    done
-    tools/ssh.sh 'cat > /media/mmcblk0p1/e30/flash/flash_appfs.sh && sync' < tools/flash_appfs.sh || exit 1
-    args="$(m "$img") $(stat -f %z "$img") $(m "$stock") $(m "$rec") $(m "$x/recdata-enter.bin")"
-    if [ -z "$write" ]; then exec tools/ssh.sh "sh /media/mmcblk0p1/e30/flash/flash_appfs.sh check $args"; fi
-    tools/ssh.sh "(sh /media/mmcblk0p1/e30/flash/flash_appfs.sh write $args > /dev/null 2>&1 &)" || exit 1
-    sleep 5; seen=0; t0=$(date +%s); done=
-    while [ -z "$done" ] && [ $(( $(date +%s) - t0 )) -lt 1200 ]; do
-        if l=$(tools/ssh.sh 'cat $(ls -t /media/mmcblk0p1/e30/flash/flash-*.log | sed -n 1p)' 2>/dev/null); then
-            echo "$l" | sed -n "$((seen + 1)),\$p"; seen=$(echo "$l" | wc -l)
-            echo "$l" | grep -q 'stopped before writing' && exit 1
-            echo "$l" | grep -q 'rebooting' && done=1
-        fi
-        sleep 10
-    done
-    [ -n "$done" ] || { echo "no 'rebooting' line after 20 minutes; look at the camera before doing anything else"; exit 1; }
-    echo "waiting for the camera to come back"; sleep 30
-    for i in $(seq 60); do r=$(tools/ssh.sh 'sed "s/\..*//" /proc/uptime' 2>/dev/null) && [ "$r" -lt 600 ] && break; sleep 5; done
-    exec tools/ssh.sh 'echo "up $(sed "s/ .*//" /proc/uptime)  camera $(date -u +%s)"; ls -d /system/e30 /system/ssh 2>&1;
-        cat /tmp/e30-kpatch.log /tmp/e30-start.log 2>&1; for p in $(pidof ai_eufy); do readlink /proc/$p/exe; done;
-        sed -n "\$p" $(ls -t /media/mmcblk0p1/e30/flash/flash-*.log | sed -n 1p)'
+    apply=; stock=
+    for a; do case $a in --write) apply=--apply ;; --stock) stock=--stock ;;
+        *) echo "unknown option $a" >&2; exit 2 ;; esac; done
+    exec ./e30ctl update e30 ${apply:+"$apply"} ${stock:+"$stock"}
 fi
 
 # On the camera: MODE IMG_MD5 IMG_SIZE STOCK_MD5 RECDATA_MD5 ENTER_MD5
@@ -52,7 +19,10 @@ export PATH=/bin:/sbin:/usr/bin:/usr/sbin
 trap '' HUP
 mode=$1; img_md5=$2; img_size=$3; stock_md5=$4; rec_md5=$5; enter_md5=$6
 d=/media/mmcblk0p1/e30/flash
-log=$d/flash-$(date +%Y%m%dT%H%M%S).log
+op=$7
+case $op in ''|*[!0-9a-f]*) exit 2 ;; esac
+[ "$(cat /tmp/e30-flash.lock/owner)" = "$op" ] || exit 1
+log=$d/flash-$op.log
 say() { echo "$(date +%H:%M:%S) $(sed 's/ .*//' /proc/uptime) $*" >> "$log"; [ "$mode" = check ] && echo "$*"; sync; }
 fail() { say "FAIL: $*"; bad=1; }
 head8() { dd if="$1" bs=8 count=1 2>/dev/null | hexdump -v -e '8/1 "%02x"'; }
@@ -65,7 +35,7 @@ to_stop() {
         e=$(readlink $p/exe 2>/dev/null)
         case $e in
             /system/bin/guard) ;;
-            /system/*|/run/e30-rec/*|/run/e30-events/*|/run/e30-rtsp/*) echo "${p#/proc/} $e" ;;
+            /system/*|/run/e30-rec/*|/run/e30-events/*|/run/e30-rtsp/*|/run/e30-hk3/*) echo "${p#/proc/} $e" ;;
             *)  # a shell still reading one of our scripts from the partition about to be rewritten
                 case "$(tr '\0' ' ' < $p/cmdline 2>/dev/null)" in *" /system/e30/"*) echo "${p#/proc/} script:$(tr '\0' ' ' < $p/cmdline | sed 's|.*/system/e30/\([^ ]*\).*|\1|')" ;; esac ;;
         esac
@@ -92,12 +62,16 @@ command -v flashcp > /dev/null || fail "no flashcp"
 others=
 for p in /proc/[0-9]*; do
     e=$(readlink $p/exe 2>/dev/null); [ -n "$e" ] || continue
-    case $e in /system/*) continue ;; esac
+    case $e in /system/*|/run/e30-rec/*|/run/e30-events/*|/run/e30-rtsp/*|/run/e30-hk3/*) continue ;; esac   # stopped below; hk3tx keeps the app's code mapped
     grep -q ' /system/' $p/maps 2>/dev/null && others="$others ${p#/proc/}:$e"
 done
 [ -z "$others" ] || fail "processes outside /system map files from it:$others"
 say "will stop: $(to_stop | sed 's|.*/||' | tr '\n' ' ')"
-if [ -n "$bad" ]; then say "stopped before writing"; exit 1; fi
+if [ -n "$bad" ]; then
+    say "stopped before writing"
+    if [ "$mode" = write ]; then rm /tmp/e30-flash.lock/owner && rmdir /tmp/e30-flash.lock; fi
+    exit 1
+fi
 if [ "$mode" != write ]; then say "dry run: all checks passed, nothing written"; exit 0; fi
 
 touch /tmp/upgrading; say "guard's checks off; waiting 12 s"; sleep 12

@@ -1,7 +1,7 @@
 # Architecture
 
 The E30 runs Eufy's own app (`baize_eufy` 1.2.2.2) unchanged from flash. Our
-appfs image adds files under `/system/e30/` and `/system/ssh/` and makes four
+appfs image adds files under `/system/e30/` and `/system/ssh/` and makes five
 edits to `init/app_init.sh`; everything else happens in RAM after the app has
 started. A reboot with `/data/e30-off` present starts the camera as shipped,
 apart from SSH.
@@ -10,14 +10,14 @@ apart from SSH.
 
 | Place | What is there |
 | --- | --- |
-| appfs (mtd3, 18,415,616 bytes) | Our image, squashfs xz: the vendor tree, `/system/e30/` with `manifest.md5`, and `/system/ssh/` (key-only Dropbear on port 2222). 335,872 bytes spare. |
-| `/data/e30/` (jffs2) | `settings` (`key=value`), `rtsp-credentials` (mode 600) and the boot markers. Written by `e30ctl`, read at boot. |
+| appfs (mtd3, 18,415,616 bytes) | Our image, squashfs xz: the vendor tree, `/system/e30/` with `manifest.md5`, and `/system/ssh/` (key-only Dropbear on port 2222). 28,672 bytes spare. |
+| `/data/e30/` (jffs2) | `settings` (`key=value`), `rtsp-credentials` (mode 600) and the boot markers. Written by `e30ctl`, read at boot. In 4K HomeKit mode also `hk3-switches` and `hk3-motion-enabled`, which `hk3.so` writes when Home changes HomeKit Camera Active, Streaming Enabled or Motion Enabled. |
 | `/data/enable_tcpdump` | An empty file the stock app reads at boot (see "Ways back"). |
 | SD card | Clips in `Camera00/continue/` and `Camera00/event/`, the flight log in `e30/flight/`, the app's own log in `log/`. |
 | `/tmp/e30/status` | The health verdict for this boot. Logs of our programs are in `/tmp/e30-*.log`. |
 | The Mac, `~/.local/state/eufy-e30/` | SSH keys, the full flash backup taken before the first change, builds, update journals and the RTSP credentials. Never in this repository. |
 
-## The four edits to `app_init.sh`
+## The five edits to `app_init.sh`
 
 `tools/build_appfs.py` makes each edit only if the vendor text occurs exactly
 once, and refuses an unexpected file.
@@ -33,7 +33,42 @@ once, and refuses an unexpected file.
    HomeKit's own detection is done by the home hub and needs only the app's
    motion event.
 3. `cloud.sh` runs before `baize_eufy` (see "Eufy's updater and cloud").
-4. `start.sh` starts in the background right after guard.
+4. Before guard, `hk3/prepare.sh` runs. With `homekit=4k` (and the files
+   matching the manifest, the expected `homekit`, and no `boot-failed`) it
+   copies `hk3.so`, `hk3tx` and `hk3fdk` to `/run/e30-hk3`, starts `hk3tx` and
+   prints the library, and guard starts with it in `LD_PRELOAD`, so a `homekit`
+   that guard restarts keeps it; otherwise it prints nothing and guard starts
+   as shipped. `hk3tx` is told which of the app's shared buffers to read, the
+   one `record_eufy` has attached for video and the later of `homekit`'s two
+   for sound, because the app hands their keys out in the order they are
+   asked for and that order differs from boot to boot.
+   `start.sh` starts in the background right after guard.
+5. `homekit` starts with the same `LD_PRELOAD` in 4K mode, and exactly as the
+   vendor's line otherwise. `hk3.so` acts only inside `/system/bin/homekit`.
+   Two things in 4K mode reach outside it, both in RAM and gone with a
+   reboot:
+   - `hk3.so` changes one instruction in the running `baize_eufy` through
+     `/proc/PID/mem`, after checking the function around it, so the app's
+     1080p snapshots are made on the 1080p encoder group and stop holding the
+     4K stream at each motion start. `/tmp/hk3-snap-stock` puts it back.
+   - `hk3tx` keeps the code that `baize_eufy` and `homekit` come back to
+     locked in memory, up to 8 MB. Without it the camera drops code within
+     minutes, and the first key frame, snapshot or motion start after a quiet
+     spell waits on flash.
+
+   Two more go through the vendor's own code, which saves them as it would
+   for the Eufy app:
+   - Home's Status Light switch. `hk3.so` reads and writes it with the
+     platform calls that the vendor's HomeKit uses for the same switch.
+   - `e30ctl motion`. The Mac leaves a request in a folder under `/tmp/hk3`
+     that only this `homekit` owns. `hk3.so` removes the request, publishes
+     the app's own motion on-off message once, and writes what it did
+     beside it. The Mac then reads the app's value to confirm it, and
+     nothing is sent a second time.
+
+   Home's Motion Enabled, which the hub turns off with the camera, is
+   `hk3.so`'s own. While it is off the motion messages still reach the SD
+   event recorder and ONVIF, and none is passed on to Home.
 
 ## A boot
 
@@ -78,14 +113,40 @@ The sequence steps:
   without it the app stops filling the 4K buffer.
 - `events` starts `e30_motion`, which listens on the app's event socket, and a
   second `e30_rec` that writes a clip around each motion event.
+- With `onvif=on` and a saved RTSP credential, `e30_motion` also keeps a short
+  history of motion starts and ends in RAM, and the same program starts a
+  second time as `e30_onvif`: an ONVIF event service on port 8081 of the
+  Wi-Fi interface's private address, at a lower priority than the streams. It
+  asks for the RTSP username and password as a WS-Security digest on every
+  call and serves PullPoint subscriptions with one motion topic. If
+  `events=off`, the listener runs without the event recorder.
 
 ## Video and audio paths
 
 | Source | Goes to |
 | --- | --- |
-| Channel 0: 3840x2160 H.265, 20 fps | The app's shared buffer `0x5555888d`, read by `e30_rtspd` (RTSP on port 8554, path `/live`, with a username and password) and by both `e30_rec` (plain MP4, 30 s continuous clips, event clips) |
+| Channel 0: 3840x2160 H.265, 20 fps | The app's shared buffer that `record_eufy` has attached (`0x5555888d` when stock HomeKit starts at boot, `0x5555888f` in 4K mode; each start script looks it up), read by `e30_rtspd` (RTSP on port 8554, path `/live`, with a username and password) and by both `e30_rec` (plain MP4, 30 s continuous clips, event clips) |
 | Channel 1: 1920x1080 H.264, 20 fps | HomeKit live view and Secure Video, through the app's `homekit` process and the home hub |
 | Microphone, 16 kHz | AAC-LC into RTSP and the MP4 clips; AAC-ELD into HomeKit |
+
+In 4K HomeKit mode `hk3tx` sends channel 0 itself, by two routes. A phone on
+the home network gets RTP straight from the camera, with the app's AAC-ELD as
+its sound. Through the home hub (away from home, and sometimes at home) it is
+WebRTC, where only Opus is taken: `hk3tx` decodes the AAC-ELD and encodes
+Opus while such a viewer is connected. Talk comes back as AAC-ELD on the
+first route and as Opus on the second; `hk3tx` turns either into what the
+app's talk decoder takes and `hk3.so` hands it to the app's speaker path,
+telling the app when talking starts and stops. The AAC work is FDK-AAC's.
+A build with FDK-AAC linked in is too big for the image, so the build meant
+for flashing (`hk3tx-lean`) hands it to `hk3fdk`, a small program beside it
+that uses the `libfdk-aac.so` the camera already has. Talk plays through
+the speaker unless `talk=off` is saved.
+
+For a Secure Video clip `hk3tx` writes 4 s fragments to `/tmp/hk3rec` and
+`hk3.so` hands them to the hub as it asks. The fragments are RAM, about
+1.6 MB each by day, so they are cleared as soon as the clip is over:
+when the hub has been sent the end of the stream, `hk3.so` tells `hk3tx` at
+once. A hub that stops asking without that ends the clip after 20 s.
 
 The recorders keep at least 1.5 GiB free on the card by deleting the oldest
 MP4 clips. The app deletes every MP4 in `Camera00` when free space drops to
@@ -98,7 +159,10 @@ process ID it had when the sequence ran, the patched bytes in place (and the
 updater block if it was applied), channel 0 at 3840x2160 H.265 within 2 fps of
 the saved rate, the audio pipe loaded, RTSP listening on 8554 when Wi-Fi has
 an address, the motion listener running, and the current clip growing when
-the card is mounted. An audio load that is waiting for a HomeKit live view to
+the card is mounted. With `homekit=4k`, `hk3tx` running with the recorder's
+buffer attached and `homekit` started with `hk3.so`. ONVIF not listening is
+noted in the status and does not fail the boot. A camera not paired with HomeKit keeps channel 0 at 1080p; that
+boot counts as healthy and says so, and 4K follows on a paired boot. An audio load that is waiting for a HomeKit live view to
 close counts as healthy, and the status says so.
 
 A failure writes the reason to `/tmp/e30/status` and `/data/e30/last-verdict`
@@ -121,6 +185,9 @@ healthy boot, so an owner's restart is not counted.
 | `clips` | `both`, `continuous`, `events` | `both` | `e30ctl recording plain --clips` |
 | `retention` | `oldest`, `off` | `oldest` | `e30ctl recording plain --retention` |
 | `updater`, `cloud` | `blocked`, `allowed` | `allowed` | `e30ctl updater`, `e30ctl cloud` |
+| `homekit` | `stock`, `4k` | `stock` | `e30ctl homekit` |
+| `talk` | `on`, `off` | `on` | `e30ctl talk` (4K HomeKit only: Talk through the speaker) |
+| `onvif` | `off`, `on` | `off` | `e30ctl onvif` (ONVIF motion events on port 8081) |
 
 While `/data/e30` does not exist, `start.sh` reads the same files from `e30/`
 on the card; with neither, it runs the defaults without markers.
@@ -171,7 +238,7 @@ to keep, and both are off by default on a fresh `/data/e30`.
 - `tools/build_appfs.py` builds the image from the vendor appfs, checks it
   against the camera's backup, and refuses unexpected input. The same source
   gives the same bytes.
-- `tools/run_tests.sh` runs the eleven Mac test scripts; `--camera` adds the
+- `tools/run_tests.sh` runs every Mac test script; `--camera` adds the
   busybox checks on the camera, which run in `/tmp` and touch nothing else.
 - `tools/flash_appfs.sh` is what `e30ctl update` calls. It is a dry run unless
   given `--write`.

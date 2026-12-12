@@ -32,7 +32,8 @@ kill $stub 2>/dev/null
 # The boot scripts against made-up programs. setup DIR UPTIME STATE(data|card|none)
 setup() {
     t=$1; rm -rf $t; s=$t/sys
-    mkdir -p $s/bin $s/patch $s/uhd $s/audiopipe $s/recstop $s/updater $t/ram $t/bin $t/card
+    mkdir -p $s/hk3 $s/bin $s/patch $s/uhd $s/audiopipe $s/recstop $s/updater $t/ram $t/bin $t/card
+    cp "$real/hk3/prepare.sh" "$s/hk3/" || exit 1
     cp $real/start.sh $real/sequence.sh $real/health.sh $s/
     for p in bin/e30_flight:flight bin/e30_jflush:jflush start-rtsp.sh:rtsp start-events.sh:events audiopipe/load.sh:audio; do
         printf '#!/bin/sh\necho "%s $*" >> %s/calls\n' ${p##*:} $t > $s/${p%%:*}; chmod 755 $s/${p%%:*}
@@ -82,7 +83,10 @@ t=$B/d; setup $t 31.00 data; run $t
 ! grep -q "^patch $t/sys/patch$" $t/calls && ! grep -q '^uhd' $t/calls && grep -q '^rec ' $t/calls && [ "$(st $t)" = "confirmed; no RAM patches or 4K this boot" ] \
     && ok "started late: no patch, no 4K, the rest runs" || no "late: $(st $t)"
 
-t=$B/e; setup $t 8.25 data; echo old > $t/data/boot-pending; echo 2 > $t/data/boot-retries; echo 'channel 0 runs at 9 fps, not 20' > $t/data/last-verdict; run $t
+t=$B/e; setup $t 8.25 data; echo old > $t/data/boot-pending
+echo 1 > $t/data/boot-retries
+sh "$t/sys/hk3/prepare.sh" --may-start "$t/data" && ok "one retry still permits startup" || no "one retry refused"
+echo 2 > $t/data/boot-retries; echo 'channel 0 runs at 9 fps, not 20' > $t/data/last-verdict; run $t
 [ ! -f $t/calls ] && grep -q 'channel 0 runs at 9 fps' $t/data/boot-failed 2>/dev/null && [ ! -f $t/data/boot-pending ] && ok "after two retries nothing starts and the refusal names the last verdict" || no "latch: $(st $t)"
 rm -f $t/out; run $t
 [ ! -f $t/calls ] && [ -f $t/data/boot-failed ] && ok "the refusal holds on the next boot" || no "latched refusal"

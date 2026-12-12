@@ -30,8 +30,8 @@ for step in "$@"; do
     rec)        # stop the stock recorder starting clips, then run ours
         sh "$sys/patch/patch.sh" "$sys/recstop" record_eufy || { log "recstop failed"; exit 1; }
         (sh "$sys/start-rec.sh" "$sys/bin" "$E30_SETTINGS" >> "$ram/e30-rec.log" 2>&1 &) ;;
-    events)     # motion listener and a second recorder for event clips
-        (sh "$sys/start-events.sh" "$sys/bin" "$E30_SETTINGS" >> "$ram/e30-events.log" 2>&1 &) ;;
+    events|motion)     # one listener for whichever consumers are enabled
+        (E30_EVENT_MODE=$step sh "$sys/start-events.sh" "$sys/bin" "$E30_SETTINGS" >> "$ram/e30-events.log" 2>&1 &) ;;
     esac
     log "$step done"
     sleep "${E30_STEP_GAP:-3}"

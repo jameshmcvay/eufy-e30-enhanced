@@ -26,14 +26,27 @@ check() {
     if [ -n "$E30_PATCHED" ]; then
         sh "$sys/patch/patch.sh" --verify "$sys/patch" > /dev/null 2>&1 || { why="the RAM patches are not in place"; return 1; }
     else notes="$notes; no RAM patches or 4K this boot"; fi
-    if ran updater-block; then
+    if [ "$(setting updater allowed)" = blocked ]; then
+        [ -s "$sys/updater/patches.txt" ] || { why="the updater block is not in place"; return 1; }
         sh "$sys/patch/patch.sh" --verify "$sys/updater" > /dev/null 2>&1 || { why="the updater block is not in place"; return 1; }
     fi
-    if ran uhd; then
+    if ran uhd && grep -q 'HomeKit is not paired' "$ram/e30-sequence.log" 2>/dev/null; then
+        notes="$notes; HomeKit is not paired, so channel 0 stays as the app runs it until a paired boot"
+    elif ran uhd; then
         enc=$(impdbg --enc_info 2>/dev/null | sed -n 's/.*CHANNEL 0 *\([0-9]*\)x *\([0-9]*\) *START \(H26[45]\).*Fps:\([0-9]*\).*/\1x\2 \3 \4/p')
         set -- $enc
         [ "$1" = 3840x2160 ] && [ "$2" = H265 ] || { why="channel 0 is ${enc:-not encoding}, not 3840x2160 H265"; return 1; }
         d=$(($3 - E30_FPS)); [ "$d" -ge -2 ] && [ "$d" -le 2 ] || { why="channel 0 runs at $3 fps, not $E30_FPS"; return 1; }
+    fi
+    if [ -d "${E30_HK3_RUN:-/run/e30-hk3}" ]; then     # 4K HomeKit: prepare.sh set it up before guard and homekit started
+        x=$(cat "${E30_HK3_RUN:-/run/e30-hk3}/sender.pid" 2>/dev/null)
+        case " $(pidof hk3tx) " in *" ${x:-none} "*) ;; *) why="4K HomeKit: hk3tx is not running"; return 1 ;; esac
+        k=$(sed -n 's/.*SYSV\([0-9a-f]*\).*/\1/p' "${E30_PROC:-/proc}/$(pidof record_eufy)/maps" 2>/dev/null | sed -n 1p)
+        h=$(pidof homekit) && grep -q hk3.so "${E30_PROC:-/proc}/$h/maps" 2>/dev/null || { why="4K HomeKit: homekit is running without hk3.so"; return 1; }
+        a=$(sed -n 's/.*SYSV\([0-9a-f]*\).*/\1/p' "${E30_PROC:-/proc}/$h/maps" | sort -u | sed -n '2p')
+        maps=${E30_PROC:-/proc}/$x/maps
+        grep -q "SYSV${k:-none} " "$maps" 2>/dev/null || { why="4K HomeKit: hk3tx is not reading the recorder's buffer"; return 1; }
+        grep -q "SYSV${a:-none} " "$maps" 2>/dev/null || { why="4K HomeKit: hk3tx is not reading HomeKit audio"; return 1; }
     fi
     if ran audio; then        # the loader holds its codec switch while a HomeKit live view is open
         a=$ram/e30-seq/audio.exit; grace=${E30_AUDIO_GRACE:-30}; n=0
@@ -52,6 +65,10 @@ check() {
         if ip -4 addr show dev wlan0 2>/dev/null | grep -q inet; then
             pidof e30_rtspd > /dev/null && netstat -tln 2>/dev/null | grep -q ':8554 ' || { why="RTSP is not listening on port 8554"; return 1; }
         else notes="$notes; Wi-Fi has no address, RTSP not checked"; fi
+    fi
+    if ran onvif; then
+        pidof e30_motion >/dev/null && pidof e30_onvif >/dev/null && netstat -tln 2>/dev/null | grep -q ':8081 ' ||
+            notes="$notes; ONVIF unavailable"
     fi
     if ran events; then pidof e30_motion > /dev/null || { why="the motion listener is not running"; return 1; }; fi
     if ran rec && [ "$(setting clips both)" != events ] && [ "$(setting retention oldest)" != off ]; then

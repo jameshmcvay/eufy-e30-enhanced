@@ -39,7 +39,7 @@ if [ -n "$state" ]; then
     [ -f "$state/boot-failed" ] && { status "refused: $(cat "$state/boot-failed")"; exit 0; }
     if [ -f "$state/boot-pending" ]; then
         n=$(cat "$state/boot-retries" 2>/dev/null); case $n in ''|*[!0-9]*) n=0 ;; esac; n=$((n + 1))
-        if [ "$n" -gt 2 ]; then
+        if ! sh "$sys/hk3/prepare.sh" --may-start "$state"; then
             echo "three boots in a row were not confirmed (last: $(cat "$state/last-verdict" 2>/dev/null || echo no verdict))" > "$state/boot-failed"
             rm -f "$state/boot-pending" "$state/boot-retries"; sync
             status "refused: $(cat "$state/boot-failed")"; exit 0
@@ -81,7 +81,11 @@ steps=
 [ -n "$patched" ] && on uhd on && steps="$steps uhd"
 on audio on && steps="$steps audio"
 on rec on && steps="$steps rec"
-on events on && steps="$steps events"
+if on events on; then steps="$steps events"; fi
+if on onvif off && [ -n "$state" ] && [ -s "$state/rtsp-credentials" ]; then
+    started="$started onvif"
+    on events on || steps="$steps motion"
+fi
 log "started:$started; sequence:$steps"
 
 E30_SYS=$sys; E30_RAM=$ram; E30_STATE=$state; E30_APP=$app; E30_STARTED=$started; E30_STEPS=$steps

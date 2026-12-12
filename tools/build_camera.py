@@ -46,7 +46,7 @@ PROGRAMS = {
     'e30_rec': lambda: link('e30_rec', [cc('rtsp/e30_rec.c'), *[cc(f'third_party/eufy2k-recording/{f}') for f in MP4]]),
     'e30_rec-pcm': lambda: link('e30_rec-pcm', [cc('rtsp/e30_rec.c', '-DWITH_FDK', *INC),
                                                 *[cc(f'third_party/eufy2k-recording/{f}') for f in MP4]], cxx=True),
-    'e30_motion': lambda: link('e30_motion', [cc('rtsp/e30_motion.c')]),
+    'e30_motion': lambda: link('e30_motion', [cc('rtsp/e30_motion.c', '-DWITH_ONVIF'), cc('rtsp/e30_onvif.c')]),
     'e30_fill': lambda: link('e30_fill', [cc('tools/e30_fill.c')]),
     'e30_flight': lambda: link('e30_flight', [cc('tools/e30_flight.c')]),
     'e30_jwalk': lambda: link('e30_jwalk', [cc('tools/e30_jwalk.c')]),
