@@ -37,7 +37,7 @@
 #define DIGEST WSSE_BASE "username-token-profile-1.0#PasswordDigest"
 #define DIALECT "http://www.onvif.org/ver10/tev/topicExpression/ConcreteSet"
 #define CONCRETE "http://docs.oasis-open.org/wsn/t-1/TopicExpression/Concrete"
-#define TOPIC "tns1:RuleEngine/CellMotionDetector/Motion"
+#define TOPICS 2
 #define DEVICE "/onvif/device_service"
 #define EVENTS "/onvif/events"
 #define SUB EVENTS "/sub/"
@@ -50,12 +50,13 @@ static const char *credentials, *feed;
 static char base[64];
 static struct motion_history history;
 static unsigned serial;
+static const char *const topic_paths[TOPICS] = {"RuleEngine/CellMotionDetector/Motion", "VideoSource/MotionAlarm"};
 static struct subscription {
-    unsigned id;
+    unsigned id, topics;                /* topics: one bit per entry of topic_paths */
     int64_t expiry, generation;
     uint64_t cursor;
     struct motion_event initial;
-    int initialized;
+    int initialized, part;              /* part: the next topic to send for the current event */
 } subs[SUBSCRIBERS];
 
 struct client {
@@ -186,6 +187,7 @@ static void snapshot(struct subscription *s)
     s->generation = history.generation;
     s->cursor = history.count;
     s->initialized = 1;
+    s->part = 0;
     s->initial = (struct motion_event){time(NULL), history.count ?
         history.events[(history.count - 1) % HISTORY].active : 0};
 }
@@ -243,6 +245,12 @@ static void times(struct client *c, struct subscription *s, const char *prefix)
            prefix, current, prefix, prefix, expiry, prefix);
 }
 
+static int next_topic(unsigned topics, int from)
+{
+    while (from < TOPICS && !(topics >> from & 1)) ++from;
+    return from;
+}
+
 static void pull(struct client *c)
 {
     struct subscription *s = lookup(c->pulling);
@@ -255,17 +263,21 @@ static void pull(struct client *c)
     c->delivering = s->id;
     for (int i = 0; i < c->limit && (s->initialized || s->cursor < history.count); ++i) {
         int initial = s->initialized;
-        struct motion_event e = initial ? s->initial : history.events[s->cursor++ % HISTORY];
-        s->initialized = 0;
+        struct motion_event e = initial ? s->initial : history.events[s->cursor % HISTORY];
+        int part = next_topic(s->topics, s->part);
         char utc[32];
         stamp(e.utc, utc);
-        append(c, "<b:NotificationMessage><b:Topic Dialect=\"" CONCRETE "\">" TOPIC "</b:Topic><b:Message>"
-               "<tt:Message UtcTime=\"%s\" PropertyOperation=\"%s\"><tt:Source>"
-               "<tt:SimpleItem Name=\"VideoSourceConfigurationToken\" Value=\"Video0\"/>"
-               "<tt:SimpleItem Name=\"VideoAnalyticsConfigurationToken\" Value=\"Analytics0\"/>"
-               "<tt:SimpleItem Name=\"Rule\" Value=\"Motion\"/></tt:Source><tt:Data>"
-               "<tt:SimpleItem Name=\"IsMotion\" Value=\"%s\"/></tt:Data></tt:Message>"
-               "</b:Message></b:NotificationMessage>", utc, initial ? "Initialized" : "Changed", e.active ? "true" : "false");
+        append(c, "<b:NotificationMessage><b:Topic Dialect=\"" CONCRETE "\">tns1:%s</b:Topic><b:Message>"
+               "<tt:Message UtcTime=\"%s\" PropertyOperation=\"%s\"><tt:Source>",
+               topic_paths[part], utc, initial ? "Initialized" : "Changed");
+        if (part) append(c, "<tt:SimpleItem Name=\"Source\" Value=\"Video0\"/>");
+        else append(c, "<tt:SimpleItem Name=\"VideoSourceConfigurationToken\" Value=\"Video0\"/>"
+                    "<tt:SimpleItem Name=\"VideoAnalyticsConfigurationToken\" Value=\"Analytics0\"/>"
+                    "<tt:SimpleItem Name=\"Rule\" Value=\"Motion\"/>");
+        append(c, "</tt:Source><tt:Data><tt:SimpleItem Name=\"%s\" Value=\"%s\"/></tt:Data></tt:Message>"
+               "</b:Message></b:NotificationMessage>", part ? "State" : "IsMotion", e.active ? "true" : "false");
+        s->part = next_topic(s->topics, part + 1);
+        if (s->part == TOPICS) { s->part = 0; s->initialized = 0; s->cursor += !initial; }
     }
     append(c, "</t:PullMessagesResponse>");
     end(c);
@@ -304,7 +316,11 @@ static void properties(struct client *c)
            "<tt:SimpleItemDescription Name=\"VideoAnalyticsConfigurationToken\" Type=\"tt:ReferenceToken\"/>"
            "<tt:SimpleItemDescription Name=\"Rule\" Type=\"xs:string\"/></tt:Source><tt:Data>"
            "<tt:SimpleItemDescription Name=\"IsMotion\" Type=\"xs:boolean\"/></tt:Data></tt:MessageDescription>"
-           "</Motion></CellMotionDetector></tns1:RuleEngine></wstop:TopicSet>"
+           "</Motion></CellMotionDetector></tns1:RuleEngine>"
+           "<tns1:VideoSource><MotionAlarm wstop:topic=\"true\"><tt:MessageDescription IsProperty=\"true\"><tt:Source>"
+           "<tt:SimpleItemDescription Name=\"Source\" Type=\"tt:ReferenceToken\"/></tt:Source><tt:Data>"
+           "<tt:SimpleItemDescription Name=\"State\" Type=\"xs:boolean\"/></tt:Data></tt:MessageDescription>"
+           "</MotionAlarm></tns1:VideoSource></wstop:TopicSet>"
            "<b:TopicExpressionDialect>" CONCRETE "</b:TopicExpressionDialect>"
            "<b:TopicExpressionDialect>" DIALECT "</b:TopicExpressionDialect>"
            "<t:MessageContentSchemaLocation>http://www.onvif.org/onvif/ver10/schema/onvif.xsd"
@@ -312,28 +328,46 @@ static void properties(struct client *c)
     end(c);
 }
 
-static int motion_filter(const struct document *d, int op)
+/* One advertised topic under a prefix bound to the ONVIF topic namespace: its bit, else 0. */
+static unsigned filter_topic(const struct document *d, int expr, struct span topic)
 {
-    int filter = child(d, op, EVT, "Filter");
-    if (!filter) return 1;
-    int expr = child(d, filter, WSN, "TopicExpression");
-    for (int i = filter + 1; i <= d->count; ++i)
-        if (d->nodes[i].parent == filter && i != expr) return 0;
-    if (!expr) return !d->nodes[filter].value.n;
-    struct span dialect = attr(d, expr, "Dialect");
-    if (!equals(dialect, CONCRETE) && !equals(dialect, DIALECT)) return 0;
-    struct span topic = d->nodes[expr].value;
     const char *colon = topic.p ? memchr(topic.p, ':', topic.n) : NULL;
     if (!colon || colon == topic.p || colon - topic.p > 40) return 0;
     size_t prefix = colon - topic.p;
-    if (!equals((struct span){colon + 1, topic.n - prefix - 1}, "RuleEngine/CellMotionDetector/Motion")) return 0;
+    unsigned bit = 0;
+    for (int i = 0; i < TOPICS; ++i)
+        if (equals((struct span){colon + 1, topic.n - prefix - 1}, topic_paths[i])) bit = 1u << i;
     char decl[48] = "xmlns:";
     memcpy(decl + 6, topic.p, prefix);
-    for (int i = expr; i; i = d->nodes[i].parent) {
+    for (int i = expr; bit && i; i = d->nodes[i].parent) {
         struct span ns = attr(d, i, decl);
-        if (ns.p) return equals(ns, TN);
+        if (ns.p) return equals(ns, TN) ? bit : 0;
     }
     return 0;
+}
+
+/* The topics a subscription asks for, all of them without a filter; 0 for a filter not offered. */
+static unsigned motion_filter(const struct document *d, int op)
+{
+    unsigned all = (1u << TOPICS) - 1, topics = 0;
+    int filter = child(d, op, EVT, "Filter");
+    if (!filter) return all;
+    int expr = child(d, filter, WSN, "TopicExpression");
+    for (int i = filter + 1; i <= d->count; ++i)
+        if (d->nodes[i].parent == filter && i != expr) return 0;
+    if (!expr) return d->nodes[filter].value.n ? 0 : all;
+    struct span dialect = attr(d, expr, "Dialect"), rest = d->nodes[expr].value;
+    int set = equals(dialect, DIALECT);             /* only the set dialect joins topics with | */
+    if (!set && !equals(dialect, CONCRETE)) return 0;
+    for (;;) {
+        const char *bar = set && rest.p ? memchr(rest.p, '|', rest.n) : NULL;
+        struct span topic = {rest.p, bar ? (size_t)(bar - rest.p) : rest.n};
+        unsigned bit = filter_topic(d, expr, topic);
+        if (!bit) return 0;
+        topics |= bit;
+        if (!bar) return topics;
+        rest = (struct span){bar + 1, rest.n - topic.n - 1};
+    }
 }
 
 static void dispatch(struct client *c, char *path, const char *xml)
@@ -372,9 +406,8 @@ static void dispatch(struct client *c, char *path, const char *xml)
         properties(c);
         return;
     } else if (!strcmp(path, EVENTS) && named(&d, op, EVT, "CreatePullPointSubscription")) {
-        if (!motion_filter(&d, op)) {
-            fault(c, "400 Bad Request", "b:InvalidFilterFault"); return;
-        }
+        unsigned topics = motion_filter(&d, op);
+        if (!topics) { fault(c, "400 Bad Request", "b:InvalidFilterFault"); return; }
         int term = child(&d, op, EVT, "InitialTerminationTime");
         int life = term ? duration(d.nodes[term].value, 3600) : 60;
         if (life < 1) goto invalid;
@@ -382,6 +415,7 @@ static void dispatch(struct client *c, char *path, const char *xml)
         for (int i = 0; i < SUBSCRIBERS; ++i) if (subs[i].expiry <= ticks()) { s = &subs[i]; break; }
         if (!s) { fault(c, "503 Service Unavailable", "ter:MaxPullPointsReached"); return; }
         s->id = ++serial;
+        s->topics = topics;
         s->expiry = ticks() + life * 1000;
         snapshot(s);
         begin(c, "200 OK", EVT "/EventPortType/CreatePullPointSubscriptionResponse");

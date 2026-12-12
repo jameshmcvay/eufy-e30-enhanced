@@ -27,6 +27,11 @@ NS = dict(s='http://www.w3.org/2003/05/soap-envelope', d='http://www.onvif.org/v
 WSS = 'http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-'
 NS.update(sec=WSS + 'wssecurity-secext-1.0.xsd', u=WSS + 'wssecurity-utility-1.0.xsd')
 DEVICE, EVENTS = '/onvif/device_service', '/onvif/events'
+SET = 'http://www.onvif.org/ver10/tev/topicExpression/ConcreteSet'
+CELL, ALARM = 'topic:RuleEngine/CellMotionDetector/Motion', 'topic:VideoSource/MotionAlarm'
+SOURCES = {'tns1:RuleEngine/CellMotionDetector/Motion': ('cell', 'IsMotion', {
+               'VideoSourceConfigurationToken': 'Video0', 'VideoAnalyticsConfigurationToken': 'Analytics0', 'Rule': 'Motion'}),
+           'tns1:VideoSource/MotionAlarm': ('alarm', 'State', {'Source': 'Video0'})}
 
 
 def check(name, condition):
@@ -81,9 +86,14 @@ def success(path, op):
     return root
 
 
-def create(life=60):
-    root = success(EVENTS, f'<e:CreatePullPointSubscription><e:InitialTerminationTime>PT{life}S'
-                           '</e:InitialTerminationTime></e:CreatePullPointSubscription>')
+def create_op(life=60, topic=CELL, dialect=SET):
+    filt = f'<e:Filter><b:TopicExpression Dialect="{dialect}">{topic}</b:TopicExpression></e:Filter>' if topic is not None else ''
+    return (f'<e:CreatePullPointSubscription>{filt}<e:InitialTerminationTime>PT{life}S'
+            '</e:InitialTerminationTime></e:CreatePullPointSubscription>')
+
+
+def create(life=60, **kw):
+    root = success(EVENTS, create_op(life, **kw))
     return urlsplit(root.findtext('.//w:Address', namespaces=NS)).path
 
 
@@ -91,15 +101,17 @@ def pull_op(seconds=0, limit=8):
     return f'<e:PullMessages><e:Timeout>PT{seconds}S</e:Timeout><e:MessageLimit>{limit}</e:MessageLimit></e:PullMessages>'
 
 
-def messages(root):
+def messages(root, want='cell'):
+    """(operation, value) of each message of the one topic wanted, or (topic, operation, value) with want=None."""
     events = []
     for item in root.findall('.//b:NotificationMessage', NS):
-        assert item.findtext('b:Topic', namespaces=NS) == 'tns1:RuleEngine/CellMotionDetector/Motion'
+        topic, data, source = SOURCES[item.findtext('b:Topic', namespaces=NS)]
         m = item.find('b:Message/tt:Message', NS)
         time.strptime(m.attrib['UtcTime'], '%Y-%m-%dT%H:%M:%SZ')
-        assert {it.attrib['Name']: it.attrib['Value'] for it in m.findall('tt:Source/tt:SimpleItem', NS)} == {
-            'VideoSourceConfigurationToken': 'Video0', 'VideoAnalyticsConfigurationToken': 'Analytics0', 'Rule': 'Motion'}
-        events.append((m.attrib['PropertyOperation'], m.find('tt:Data/tt:SimpleItem', NS).get('Value')))
+        assert {it.attrib['Name']: it.attrib['Value'] for it in m.findall('tt:Source/tt:SimpleItem', NS)} == source
+        value = m.find('tt:Data/tt:SimpleItem', NS)
+        assert value.get('Name') == data and want in (None, topic)
+        events.append((m.attrib['PropertyOperation'], value.get('Value')) if want else (topic, m.attrib['PropertyOperation'], value.get('Value')))
     return events
 
 
@@ -147,15 +159,17 @@ def service():
                 prop = success(EVENTS, '<e:GetEventProperties/>')
                 check('motion topic is a boolean property', prop.find('.//t:TopicSet/topic:RuleEngine/CellMotionDetector/Motion/tt:MessageDescription', NS).get('IsProperty') == 'true'
                       and prop.find('.//tt:Data/tt:SimpleItemDescription', NS).get('Type') == 'xs:boolean')
+                alarm = prop.find('.//t:TopicSet/topic:VideoSource/MotionAlarm/tt:MessageDescription', NS)
+                check('MotionAlarm is advertised too, a boolean State of a video source', alarm.get('IsProperty') == 'true'
+                      and [(e.get('Name'), e.get('Type')) for e in alarm.iter('{%s}SimpleItemDescription' % NS['tt'])] ==
+                      [('Source', 'tt:ReferenceToken'), ('State', 'xs:boolean')])
                 for kw in [dict(password=None), dict(password='incorrect'), dict(age=-180), dict(age=180)]:
                     check('authentication refuses missing, wrong or stale credentials', call(DEVICE, '<d:GetServices/>', **kw)[0] == 401)
                 wire = packet(DEVICE, '<d:GetServices/>')
                 check('a captured token is usable once', receive(send(wire))[0] == 200 and receive(send(wire))[0] == 401)
                 check('a wrong security namespace is refused', receive(send(packet(DEVICE, '<d:GetServices/>').replace(b'secext-', b'seczzz-')))[0] == 401)
                 check('oversize HTTP request refused', receive(send(b'POST / HTTP/1.1\r\nContent-Length: 8192\r\n\r\n'))[0] == 413)
-                filt = ('<e:CreatePullPointSubscription><e:Filter><b:TopicExpression Dialect="'
-                        'http://www.onvif.org/ver10/tev/topicExpression/ConcreteSet">topic:RuleEngine/CellMotionDetector/Motion'
-                        '</b:TopicExpression></e:Filter></e:CreatePullPointSubscription>')
+                filt = create_op()
                 ref = success(EVENTS, filt).findtext('.//w:Address', namespaces=NS)
                 success(urlsplit(ref).path, '<b:Unsubscribe/>')
                 check('topic filters accept the advertised property and refuse unknown ones',
@@ -210,6 +224,23 @@ def service():
                   and messages(success(d, pull_op())) == [('Initialized', 'false')])
             success(d, '<b:Unsubscribe/>')
             check('unsubscribe invalidates its endpoint', call(d, pull_op())[0] == 400)
+            alarm, both = create(topic=ALARM), create(topic=None)
+            check('a MotionAlarm subscriber gets State from the video source', messages(success(alarm, pull_op()), 'alarm') == [('Initialized', 'false')])
+            check('an unfiltered subscriber gets both topics for one state', messages(success(both, pull_op()), None) ==
+                  [('cell', 'Initialized', 'false'), ('alarm', 'Initialized', 'false')])
+            history_fixture(22, 123)
+            check('a transition reaches the MotionAlarm subscriber once', messages(success(alarm, pull_op()), 'alarm') == [('Changed', 'true')]
+                  and not messages(success(alarm, pull_op()), 'alarm'))
+            check('a message limit of one splits an event across pulls without loss',
+                  [messages(success(both, pull_op(limit=1)), None) for _ in range(3)] ==
+                  [[('cell', 'Changed', 'true')], [('alarm', 'Changed', 'true')], []])
+            success(alarm, '<b:Unsubscribe/>'); success(both, '<b:Unsubscribe/>')
+            pair = create(topic=f'{CELL}|{ALARM}')
+            check('the set dialect names both topics', [m[0] for m in messages(success(pair, pull_op()), None)] == ['cell', 'alarm'])
+            success(pair, '<b:Unsubscribe/>')
+            check('other filters are refused', all(call(EVENTS, create_op(**kw))[0] == 400 for kw in [
+                dict(topic=f'{CELL}|{ALARM}', dialect='http://docs.oasis-open.org/wsn/t-1/TopicExpression/Concrete'),
+                dict(topic='topic:VideoSource/Other'), dict(topic=f'{ALARM}|'), dict(topic=''), dict(topic=ALARM.replace('topic:', 'd:'))]))
             Path('credentials').write_text('test:replacement\n')
             check('rotation takes effect on the next request', call(a, pull_op())[0] == 401 and call(a, pull_op(), password='replacement')[0] == 200)
             Path('credentials').unlink()

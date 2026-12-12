@@ -185,11 +185,14 @@ of motion six seconds after the last movement.
 
 It answers only what motion events need: GetCapabilities, GetServices,
 GetEventProperties, and PullPoint subscriptions (create, pull, renew,
-unsubscribe, synchronization point) with one motion topic,
-`tns1:RuleEngine/CellMotionDetector/Motion`. It has no device information,
+unsubscribe, synchronization point). Motion is reported under two topics:
+`tns1:VideoSource/MotionAlarm` (source `Source=Video0`, data `State`) and
+`tns1:RuleEngine/CellMotionDetector/Motion` (data `IsMotion`). A subscription
+without a filter gets both; a filter may name either, or both joined by `|` in
+the ConcreteSet dialect. It has no device information,
 time, media or PTZ calls, and a request's timestamp must be within a minute
 of the camera's clock. It has been tried with this project's own client and
-not with a commercial recorder: one that insists on the calls it lacks will
+with one network recorder, which records on its events. A recorder that insists on the calls it lacks will
 not accept it. The address is `http://CAMERA:8081/onvif/device_service`, and
 video still comes from the RTSP address.
 

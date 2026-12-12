@@ -131,8 +131,11 @@ while it records the RTSP stream. It is off by default:
 
 The service is at `http://CAMERA:8081/onvif/device_service` and asks for the
 RTSP username and password. It answers only what motion events need
-(capabilities, event properties and PullPoint subscriptions with one motion
-topic) and has been tried only with this project's own client. A recorder
+(capabilities, event properties and PullPoint subscriptions). Motion is
+reported under two standard topics, `tns1:VideoSource/MotionAlarm` and
+`tns1:RuleEngine/CellMotionDetector/Motion`, and a recorder can subscribe to
+either or both. It has been tried with this project's own client and with
+one network recorder, which records on its events. A recorder
 that insists on device information, media or time calls will not accept
 it.
 
@@ -151,6 +154,13 @@ it.
   memory was free, a fault in the camera's kernel that this image works
   around but has not closed. The camera came back in 4K mode by itself,
   with a gap of about two minutes in the SD card's recording.
+- With the card full, the continuous recorder can stop writing after a
+  heavy start. It deletes old clips before each new one, and if that holds
+  it up for several seconds it falls a whole lap behind in the camera's
+  stream buffer without noticing. `./e30ctl status e30` then shows the boot
+  as unhealthy ("the clip being recorded is not growing"). Event clips,
+  RTSP and Home carry on, and a restart clears it. Seen once, on
+  12 December 2026; the fix is planned for v1.3.
 - Turning the camera off in Home stops live view, clips and snapshots in
   Home only, by design. The SD card keeps recording and RTSP keeps
   streaming.
