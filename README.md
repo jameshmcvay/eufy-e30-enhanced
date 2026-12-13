@@ -85,8 +85,8 @@ clip, not proof that Apple stores every clip at that size.
 
 - This is unofficial. It changes your camera's flash and can leave it
   unusable. Make the full backup in the install guide before anything else.
-- Once the cloud names are blocked, the Eufy app can no longer reach the
-  camera. Add it to Apple Home before you start.
+- Once the cloud names are blocked, the Eufy app reaches the camera only
+  from the same network. Add it to Apple Home before you start.
 - Recovery mode has never been booted. Factory mode over USB is the tested way
   back.
 - It needs an Apple Silicon Mac: the build uses a pinned zig toolchain for
@@ -154,13 +154,12 @@ it.
   memory was free, a fault in the camera's kernel that this image works
   around but has not closed. The camera came back in 4K mode by itself,
   with a gap of about two minutes in the SD card's recording.
-- With the card full, the continuous recorder can stop writing after a
-  heavy start. It deletes old clips before each new one, and if that holds
-  it up for several seconds it falls a whole lap behind in the camera's
-  stream buffer without noticing. `./e30ctl status e30` then shows the boot
-  as unhealthy ("the clip being recorded is not growing"). Event clips,
-  RTSP and Home carry on, and a restart clears it. Seen once, on
-  12 December 2026; the fix is planned for v1.3.
+- With Home recording clips back to back while you watch live view, the
+  camera's encoder drops one frame in 40 to 50, each a single 100 ms gap.
+  With Home not recording it dropped one frame in an hour of testing.
+- Live view through the home hub is paced at 8 Mbit/s, so a key frame takes
+  at least a third of a second on that route. On the home network it takes
+  about a sixth.
 - Turning the camera off in Home stops live view, clips and snapshots in
   Home only, by design. The SD card keeps recording and RTSP keeps
   streaming.

@@ -366,6 +366,14 @@ static void client_input(struct client *c)
     }
 }
 
+static void check_resync(const struct ring *r, unsigned *seen)
+{
+    if (r->resyncs == *seen) return;
+    *seen = r->resyncs;
+    for (int i = 0; i < MAX_CLIENTS; i++) clients[i].need_key = 1;
+    adts_reset(&app_audio);
+}
+
 static void deliver(uint32_t len, uint64_t pts)
 {
     static struct nal nals[64];
@@ -464,7 +472,7 @@ static int stats(void)
     const struct ring *r = &video_ring;
     uint32_t type, len, video = 0, audio = 0, keys = 0;
     uint64_t pts;
-    uint32_t head = rd32(r->seg), i, oldest = r->entries, n;
+    uint32_t head = ring_head(r), i, oldest = r->entries, n;
     uint64_t oldest_pts = ~0ull;
     struct nal nals[64];
     /* A saved buffer does not move, so walk it from the oldest entry still in the ring. */
@@ -498,7 +506,7 @@ int main(int argc, char **argv)
 {
     const char *file = NULL, *pcm_file = NULL, *bind_addr = "0.0.0.0", *auth_file = NULL;
     struct timeval last_frame, last_read, now;
-    unsigned seen_resyncs = 0, seen_audio_resyncs = 0;
+    unsigned seen_resyncs = 0;
     struct ring *r = &video_ring;
     uint32_t key = 0, pcm_key = 0;
     int port = 8554, want_stats = 0, i, ls, one = 1;
@@ -588,11 +596,7 @@ int main(int argc, char **argv)
             resync(r); if (pcm_mode) resync(&pcm_ring);
         }
         last_read = now;
-        if (r->resyncs != seen_resyncs) {           /* frames were skipped: every client resumes on a key frame */
-            seen_resyncs = r->resyncs;
-            for (i = 0; i < MAX_CLIENTS; i++) clients[i].need_key = 1;
-        }
-        if (r->resyncs != seen_audio_resyncs) { seen_audio_resyncs = r->resyncs; adts_reset(&app_audio); }
+        check_resync(r, &seen_resyncs);
         while ((len = next_frame(r, &type, &pts))) {
             last_frame = now;
             if (IS_VIDEO(type)) deliver(len, pts);

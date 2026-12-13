@@ -17,6 +17,7 @@ int aac_by_helper(void) { return 0; }
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include "media_clock.h"
 #include <sys/wait.h>
@@ -58,6 +59,7 @@ static int begin(void)
         if (sv[1] != 3 && dup2(sv[1], 3) != 3) _exit(126);
         for (int i = 4; i < 256; i++) close(i);                  /* hk3tx's sockets are not the helper's */
         setenv("LD_LIBRARY_PATH", "/system/lib", 0);
+        setpriority(PRIO_PROCESS, 0, 0);                         /* the sender's raised priority is not the encoder's */
         execl(helper, "hk3fdk", "3", (char *)0);
         _exit(127);
     }

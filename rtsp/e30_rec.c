@@ -17,7 +17,9 @@
  * oldest finished clips of our own (14 digits and ".mp4", no marker) under
  * Camera00/continue and Camera00/event are deleted to keep N MiB free (default
  * 256). Without it, recording pauses while that space is not free. Nothing
- * else is ever deleted.
+ * else is ever deleted. A child process does the deleting, because finding the
+ * oldest clip reads the card and has held this one for seconds; recording goes
+ * on meanwhile down to seven eighths of N.
  *
  * --clips events records only around motion, into Camera00/event/...: media is
  * held for 7 seconds, so a clip starts at the key frame 5 to 7 seconds before
@@ -39,6 +41,7 @@
 #include <signal.h>
 #include <stdlib.h>
 #include <sys/statvfs.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -70,6 +73,8 @@ static uint8_t sps[1024], pps[1024];
 static uint64_t file_pts0;                          /* buffer timestamp (ms) of this file's first frame */
 static unsigned clip_frames, clip_refused, clip_last_code;   /* per clip, reported when it closes */
 static unsigned files_written, file_serial;         /* file_serial changes with every file opened */
+static unsigned refused_run;                        /* frames the MP4 writer has refused in a row */
+static uint64_t video_in_us, video_out_us;          /* when a frame last came from the buffer, and last went into a file */
 
 static int write_all(void *opaque, const void *data, size_t n)
 {
@@ -97,34 +102,71 @@ static int own_clip(const char *name)
     return 1;
 }
 
-/* Oldest finished clip of ours under ROOT/Camera00/KIND/YYYYMM/YYYYMMDD. Names sort by time. */
+/* The first name in dir of this length that sorts after `after`. Returns 0 when there is none. */
+static int name_after(const char *dir, const char *after, size_t len, char *out)
+{
+    DIR *d = opendir(dir);
+    struct dirent *e;
+    int found = 0;
+    if (!d) return 0;
+    while ((e = readdir(d)))
+        if (e->d_name[0] != '.' && strlen(e->d_name) == len && strcmp(e->d_name, after) > 0 && (!found || strcmp(e->d_name, out) < 0)) {
+            memcpy(out, e->d_name, len + 1); found = 1;
+        }
+    closedir(d);
+    return found;
+}
+
+/* Oldest finished clip of ours under ROOT/Camera00/KIND/YYYYMM/YYYYMMDD: names sort by time, so it is
+ * the first one in the earliest day that has any. Only that day's folder is read through. */
 static void oldest_in(const char *kind, char *best, size_t best_size, char *best_name)
 {
-    char months[512], days[540], dir[570], marker[620];
-    DIR *dm, *dd, *df;
-    struct dirent *m, *d, *f;
+    char months[512], days[540], dir[570], marker[620], month[8] = "", next[16];
     snprintf(months, sizeof months, "%s/Camera00/%s", root, kind);
-    if (!(dm = opendir(months))) return;
-    while ((m = readdir(dm))) {
-        if (m->d_name[0] == '.' || strlen(m->d_name) != 6) continue;
-        snprintf(days, sizeof days, "%s/%s", months, m->d_name);
-        if (!(dd = opendir(days))) continue;
-        while ((d = readdir(dd))) {
-            if (d->d_name[0] == '.' || strlen(d->d_name) != 8) continue;
-            snprintf(dir, sizeof dir, "%s/%s", days, d->d_name);
+    while (name_after(months, month, 6, next)) {
+        char day[10] = "";
+        memcpy(month, next, 7);
+        snprintf(days, sizeof days, "%s/%s", months, month);
+        while (name_after(days, day, 8, next)) {
+            char first[19] = "";
+            DIR *df;
+            struct dirent *f;
+            memcpy(day, next, 9);
+            snprintf(dir, sizeof dir, "%s/%s", days, day);
             if (!(df = opendir(dir))) continue;
             while ((f = readdir(df))) {
-                if (!own_clip(f->d_name) || (best_name[0] && strcmp(f->d_name, best_name) >= 0)) continue;
+                if (!own_clip(f->d_name) || (first[0] && strcmp(f->d_name, first) >= 0)) continue;
                 snprintf(marker, sizeof marker, "%s/.%s.open", dir, f->d_name);
                 if (!access(marker, F_OK)) continue;                 /* still being written */
-                snprintf(best, best_size, "%s/%s", dir, f->d_name);
-                snprintf(best_name, 19, "%s", f->d_name);
+                memcpy(first, f->d_name, 19);
             }
             closedir(df);
+            if (!first[0]) { rmdir(dir); continue; }                 /* a day with nothing of ours left: gone if it is empty */
+            if (!best_name[0] || strcmp(first, best_name) < 0) {
+                snprintf(best, best_size, "%s/%s", dir, first);
+                memcpy(best_name, first, 19);
+            }
+            return;
         }
-        closedir(dd);
     }
-    closedir(dm);
+}
+
+/* Bytes free for us on the card. E30_REC_FREE_MB_FILE names a file holding a number of MiB instead, for the tests. */
+static int free_space(unsigned long long *bytes)
+{
+    const char *fake = getenv("E30_REC_FREE_MB_FILE");
+    struct statvfs v;
+    if (fake) {
+        char text[24] = "";
+        FILE *f = fopen(fake, "r");
+        int ok = f && fgets(text, sizeof text, f) && text[0] >= '0' && text[0] <= '9';
+        if (f) fclose(f);
+        *bytes = (unsigned long long)strtoul(text, NULL, 10) << 20;
+        return ok ? 0 : -1;
+    }
+    if (statvfs(root, &v)) return -1;
+    *bytes = (unsigned long long)v.f_bavail * v.f_frsize;
+    return 0;
 }
 
 /* Returns 0 when at least reserve_mb is free, deleting our oldest clips first if allowed. */
@@ -132,10 +174,10 @@ static int make_room(void)
 {
     int tries;
     for (tries = 0; tries < 10000; tries++) {
-        struct statvfs v;
+        unsigned long long free_b;
         char best[600] = "", name[19] = "";
-        if (statvfs(root, &v)) return -1;
-        if ((unsigned long long)v.f_bavail * v.f_frsize >= (unsigned long long)reserve_mb << 20) return 0;
+        if (free_space(&free_b)) return -1;
+        if (free_b >= (unsigned long long)reserve_mb << 20) return 0;
         if (!retain_oldest) return -1;
         oldest_in("continue", best, sizeof best, name);
         oldest_in("event", best, sizeof best, name);
@@ -143,6 +185,25 @@ static int make_room(void)
         fprintf(stderr, "e30_rec: removed %s\n", best);
     }
     return -1;
+}
+
+/* Whether a clip may be opened now. Deleting is a child's work, so the reader of the stream buffer is
+ * never held for it: on a full card it once was for long enough to fall a whole lap behind. */
+static int room(void)
+{
+    static pid_t tidier;
+    unsigned long long free_b, want = (unsigned long long)reserve_mb << 20;
+    if (tidier > 0 && waitpid(tidier, NULL, WNOHANG)) tidier = 0;
+    if (free_space(&free_b)) return -1;
+    if (free_b >= want) return 0;
+    if (!retain_oldest) return -1;
+    if (!tidier) {
+        fflush(stderr);
+        tidier = fork();
+        if (!tidier) { make_room(); _exit(0); }
+        if (tidier < 0) { tidier = 0; return make_room(); }           /* no child to be had: as before */
+    }
+    return free_b >= want - want / 8 ? 0 : -1;
 }
 
 /* Creates ROOT/Camera00/continue/YYYYMM/YYYYMMDD/YYYYMMDDHHMMSS.mp4 exclusively, with its marker. */
@@ -210,7 +271,7 @@ static int open_file(const uint8_t *key_frame, size_t n, uint64_t pts, unsigned 
     if (find_sets(key_frame, n, &v, &vn, &s, &sn, &p, &pn, &is_hevc)) return -1;
     memset(&config, 0, sizeof config);
     config.audio_rate = audio_rate; config.audio_channels = audio_rate ? 1 : 0;
-    if (make_room()) {
+    if (room()) {
         static time_t told;
         if (time(NULL) - told > 60) { told = time(NULL); fprintf(stderr, "e30_rec: less than %lu MiB free, not recording\n", reserve_mb); }
         return -1;
@@ -274,7 +335,8 @@ static int flush_held(uint32_t duration)
         if (!r) r = mp4_sample(&writer, 1, dts, duration, key, scratch, used);
     } else r = mp4_annexb(&writer, &config, dts, duration, held, held_len, scratch, MAX_FRAME + 4096);
     if (r == -2) { fprintf(stderr, "write failed\n"); exit(1); }
-    if (r) { clip_refused++; clip_last_code = (unsigned)r; } else clip_frames++;
+    if (r) { clip_refused++; clip_last_code = (unsigned)r; refused_run++; }
+    else { clip_frames++; refused_run = 0; video_out_us = ring_clock(); }
     return r;
 }
 
@@ -282,6 +344,7 @@ static void video_frame(uint32_t len, uint64_t pts)
 {
     int hevc_guess = is_hevc, key;
     const uint8_t *v, *s, *p; size_t vn, sn, pn; int h;
+    video_in_us = ring_clock();
     if (!find_sets(frame, len, &v, &vn, &s, &sn, &p, &pn, &h)) hevc_guess = h;
     key = frame_is_key(frame, len, hevc_guess);
     if (held_valid) {
@@ -294,6 +357,7 @@ static void video_frame(uint32_t len, uint64_t pts)
     if (!fp) {
         if (!key || open_file(frame, len, pts, pcm_rate ? pcm_rate : app_rate)) return;   /* wait for a key frame */
     }
+    if (!held_valid) video_out_us = video_in_us;         /* a clip's first frame: counted from here */
     memcpy(held, frame, len); held_len = len; held_pts = pts; held_valid = 1;
     if (key) fflush(fp);
 }
@@ -401,7 +465,7 @@ int main(int argc, char **argv)
 {
     const char *file = NULL, *pcm_file = NULL;
     uint32_t key = 0, pcm_key = 0, type, len;
-    unsigned duration = 0, idle = 0, seen_resyncs = 0;
+    unsigned duration = 0, idle = 0, seen_resyncs = 0, seen_overruns = 0;
     uint64_t pts;
     time_t started = time(NULL);
     int i, use_pcm = 0;
@@ -462,8 +526,20 @@ int main(int argc, char **argv)
                 }
             }
             if (video_ring.resyncs != seen_resyncs) { seen_resyncs = video_ring.resyncs; adts_reset(&app_audio); }
+            if (video_ring.overruns != seen_overruns) {
+                seen_overruns = video_ring.overruns;
+                fprintf(stderr, "e30_rec: the reader had fallen a lap behind the stream buffer and started again (%u)\n", seen_overruns);
+            }
         }
         pump(0);
+        /* Frames coming in and none going out: the reader has lost its place in a way it cannot see.
+         * The clip is closed and the reader starts again; the next key frame opens a new clip. */
+        if (fp && (refused_run >= 60 || (video_in_us > video_out_us && video_in_us - video_out_us > 10000000))) {
+            fprintf(stderr, "e30_rec: %u frames refused in a row, none written for %.1f s: the reader starts again\n",
+                    refused_run, video_in_us > video_out_us ? (video_in_us - video_out_us) / 1e6 : 0.0);
+            flush_held(last_duration); close_file(); held_valid = 0; refused_run = 0;
+            resync(&video_ring);
+        }
         if (got) idle = 0; else if (++idle > 3000) { fprintf(stderr, "e30_rec: buffers stopped moving\n"); break; }
         usleep(5000);
     }

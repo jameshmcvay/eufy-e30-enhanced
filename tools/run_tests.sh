@@ -14,6 +14,7 @@ host e30_jwalk tools/e30_jwalk.c
 host e30_oomtest tools/e30_oomtest.c
 host e30_kpatch tools/e30_kpatch.c
 host e30_motion rtsp/e30_motion.c
+host e30_rec rtsp/e30_rec.c third_party/eufy2k-recording/plain_mp4.c third_party/eufy2k-recording/mp4_packets.c third_party/eufy2k-recording/hevc_config.c third_party/eufy2k-recording/h264_dimensions.c
 fail=0
 run() {
     name=$1; shift
@@ -27,7 +28,9 @@ run test_flight.py "$py" tools/test_flight.py "$h/e30_flight"
 run test_jflush.py "$py" tools/test_jflush.py "$h/e30_jflush"
 run test_jwalk.py "$py" tools/test_jwalk.py "$h/e30_jwalk"
 run test_ktools.py "$py" tools/test_ktools.py "$h/e30_oomtest" "$h/e30_kpatch"
+host test_ring rtsp/test_ring.c && run test_ring "$h/test_ring"
 run test_motion.py "$py" tools/test_motion.py "$h/e30_motion"
+run test_rec.py "$py" tools/test_rec.py "$h/e30_rec"
 if [ -f local/obs/mem/text.bin ] && [ -f local/obs/mem/data.bin ]; then
     run test_audiopipe.py "$py" tools/test_audiopipe.py local/obs/mem/text.bin local/obs/mem/data.bin
 else echo "skip  test_audiopipe.py (no copy of the app's memory in local/obs/mem/)"; fi

@@ -15,6 +15,7 @@
 #include "dtls.h"
 #include "sframe.h"
 #include "srtp.h"
+#include "stamps.h"
 #include "stun.h"
 
 #define MAX_SESSIONS 2
@@ -35,7 +36,6 @@
 #define BURST_US 5000
 #define KEY_WAIT_MS 700                 /* a requested key frame normally comes within a frame or two */
 #define KEY_ASK_MS 1500                 /* a key frame has time to arrive before the next is asked for */
-#define TS_SLACK 2700                   /* RTP timestamps keep the frames' spacing within 30 ms of the clock */
 #define VIDEO_PT 99
 #define AUDIO_PT 110
 #define SFRAME_KID 0x100
@@ -77,7 +77,8 @@ struct session {
     uint32_t vssrc, assrc, ts_base, last_ts, packets, octets;
     uint16_t seq;
     uint8_t group[32]; struct sframe_keys vk, ak; uint64_t ctr, actr;
-    int need_key, rewound, silence, rid, sdes;
+    int need_key, rewound, silence, rid, sdes, old_stamps;
+    struct viewer_reports reports; unsigned late_ms;                 /* late_ms: the furthest a frame was stamped behind the clock */
     struct srtp aout;                                             /* audio's own SRTP state: its sequence numbers are separate */
     uint16_t aseq; uint32_t abase, apackets, aoctets, alast_ts, sounds, silent; uint64_t audio_next_us, asr_us, alast_us, sound_us;
     uint64_t solicit_us, answer_us, connect_us, media_us, last_rx_us, consent_us, sr_us, stats_us, bytes, stats_bytes, last_pts;
@@ -380,6 +381,7 @@ static void after_dtls(struct session *s, int r)
     s->connect_us = s->last_rx_us = s->stats_us = now_us();
     /* switches for trials: silent Opus on the audio track, the rid in every video packet, SDES with each SR */
     s->silence = access("/tmp/hk3-wr-no-silence", F_OK) != 0;
+    s->old_stamps = stamps_old();                                 /* stamps held within 30 ms of the clock both ways, as v1.2 */
     s->rid = access("/tmp/hk3-wr-rid", F_OK) == 0;                /* off: with it Apple's relay never started the player (trial 14) */
     s->sdes = access("/tmp/hk3-wr-no-sdes", F_OK) != 0;
     s->audio_next_us = s->connect_us;
@@ -653,7 +655,7 @@ static void on_rtcp(struct session *s, uint8_t *b, size_t n)
         uint32_t words = (uint32_t)b[i + 2] << 8 | b[i + 3], end = i + 4 * (words + 1), fmt = b[i] & 31, pt = b[i + 1];
         if (end > len) break;
         rtcp_seen(s, b + i, end - i);
-        if (pt == 201) s->rr++;
+        if (pt == 201) { s->rr++; viewer_rtcp(&s->reports, b + i, end - i, 90000); }
         else if (pt == 200 && end - i >= 28) {                   /* a microphone stream's sender report, for LSR and DLSR */
             uint32_t from = (uint32_t)b[i + 4] << 24 | b[i + 5] << 16 | b[i + 6] << 8 | b[i + 7];
             for (int t = 0; t < TALK_STREAMS; t++) if (s->ti[t].used && s->ti[t].ssrc == from) {
@@ -1063,10 +1065,8 @@ void wr_frame(const uint8_t *b, uint32_t len, uint64_t pts, int key)
         if (!s->media_us) { s->media_us = now; ts = s->ts_base; }
         else {                                                   /* the frames' own spacing, held near the clock */
             uint32_t wall = s->ts_base + (uint32_t)((now - s->media_us) * 9 / 100);
-            ts = s->last_ts + (uint32_t)((pts - s->last_pts) * 90);
-            if ((int32_t)(ts - wall) > TS_SLACK) ts = wall + TS_SLACK;
-            if ((int32_t)(wall - ts) > TS_SLACK) ts = wall - TS_SLACK;
-            if ((int32_t)(ts - s->last_ts) <= 0) ts = s->last_ts + 1;
+            ts = stamp_next(s->last_ts, s->last_pts, pts, wall, STAMP_AHEAD, s->old_stamps ? STAMP_AHEAD : STAMP_BEHIND);
+            if ((int32_t)(wall - ts) > (int32_t)(s->late_ms * 90)) s->late_ms = (wall - ts) / 90;
         }
         s->last_pts = pts;
         const size_t chunk = RTP_PAYLOAD - 1;
@@ -1131,6 +1131,9 @@ void wr_tick(void)
                 tag(s), s->frames, s->skipped, (s->bytes - s->stats_bytes) * 8.0 / ((now - s->stats_us) / 1e6) / 1000, STATS_MS / 1000, s->nacks, s->plis,
                 s->firs, s->key_asks, s->rr, s->remb_min, s->remb_max, s->rtp_in, s->talk_frames, s->media_send_err,
                 s->media_send_err ? (s->last_errno == ENOBUFS || s->last_errno == EAGAIN ? " (socket buffer full)" : " (see errno)") : "");
+            say("webrtc %s: the viewer reports %u%% lost at worst, %u packets lost in all, jitter %u ms; frames stamped up to %u ms behind the clock%s",
+                tag(s), s->reports.lost_worst, s->reports.lost_total, s->reports.jitter_ms, s->late_ms, s->old_stamps ? " (stamps as v1.2)" : "");
+            s->reports.lost_worst = 0; s->late_ms = 0;
             s->stats_us = now; s->stats_bytes = s->bytes;
         }
     }

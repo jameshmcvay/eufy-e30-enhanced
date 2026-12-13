@@ -11,8 +11,9 @@
  *
  *   hk3tx [--key 0x5555888d | --file RING] [--pts] [--no-rewind] [--base PORT] [--rate MBIT]
  *
- * --pts takes RTP timestamps from the frames' own times; the default is the send clock, as
- * Scrypted does. --no-rewind waits for the next key frame instead of starting at the last one.
+ * RTP timestamps keep the frames' own spacing, held near the send clock (stamps.h), so that
+ * a key frame's slow send does not show as a pause. --pts takes them from the frames' times
+ * alone. --no-rewind waits for the next key frame instead of starting at the last one.
  * Sending is paced to 20 Mbit/s (--rate), so key frames and the start-up catch-up do not
  * arrive faster than Wi-Fi or the phone's socket can take them.
  * WebRTC is paced to 8 Mbit/s (--webrtc-rate) and asks hk3.so for key frames on 5045.
@@ -68,6 +69,7 @@
 #include <unistd.h>
 #include "../rtsp/ring.h"
 #include "srtp.h"
+#include "stamps.h"
 #include "switches.h"
 #include "fmp4.h"
 #include "webrtc.h"
@@ -87,11 +89,21 @@
 #define SETUP_MS 60000
 #define STATS_MS 5000
 #define BURST_US 5000                   /* pacing credit: a few packets back to back */
+#define TRIAL_RATE "/tmp/hk3-rate"      /* trial switches, read when a live view starts: Mbit/s on the direct route, */
+#define TRIAL_BURST "/tmp/hk3-burst"    /* ms of pacing credit, */
+#define TRIAL_NICE "/tmp/hk3-nice"      /* and the sender's nice value */
+#define SEND_NICE -15                   /* at nice 0 a 4K key frame took 250-900 ms to send, at -15 190-290 */
 
 static int control_fd, video_fd, audio_fd, use_pts, rewind_on_start = 1;
 static uint64_t audio_floor;
-static unsigned rate_mbit = 20, webrtc_mbit = 8;
-static uint64_t pace_us;
+static unsigned rate_mbit = 20, webrtc_mbit = 8, start_rate;
+static uint64_t pace_us, burst_us = BURST_US;
+static struct {                         /* how the sending went, for the five-second line */
+    uint64_t frame_us, key_us, sleep_us, pass_us, sent_us;  /* longest frame, longest key frame, longest sleep, longest pass without sending */
+    unsigned key_kib, key_sleeps, sleeps;
+} st;
+static long trial_value(const char *path, long def);
+static uint64_t last_send_end;          /* when the loop last finished sending, for the longest pass without */
 static struct ring video_ring, wr_ring;    /* WebRTC reads the same buffer with its own cursor */
 static volatile sig_atomic_t stopping;
 
@@ -127,9 +139,10 @@ static struct {
     int ready, playing, need_key, have_clock, audio_on;
     uint8_t id[16];
     struct stream v, a;
-    uint32_t ts_base, ticks, audio_base;
-    uint64_t setup_us, start_us, last_rx_us, last_sr_us, last_stats_us, clock_us, audio_pts0;
-    unsigned frames, audio_frames, skipped;
+    uint32_t ts_base, ticks, audio_base, ahead, behind;         /* ahead, behind: how far a stamp may leave the clock */
+    uint64_t setup_us, start_us, last_rx_us, last_sr_us, last_stats_us, clock_us, audio_pts0, last_pts;
+    unsigned frames, audio_frames, skipped, late_ms;            /* late_ms: the furthest a frame was stamped behind the clock */
+    struct viewer_reports seen;
     unsigned voice_units, voice_bad;   /* the phone's microphone */
 } ss;
 static struct direct_keys video_keys, audio_keys;
@@ -221,6 +234,16 @@ static void control(const uint8_t *m, uint32_t n)
     /* Only when hk3.so offers the AAC-ELD tier; with the Opus tier there is nothing to send yet. */
     if (audio_tier && have_audio_ring && !access(ELD_SWITCH, F_OK)) { ss.audio_on = 1; resync(&audio_ring); }
     ss.playing = 1; ss.start_us = ss.last_rx_us = ss.last_stats_us = now_us();
+    int old = stamps_old();
+    ss.ahead = old ? 0 : STAMP_AHEAD; ss.behind = old ? 0 : STAMP_BEHIND;
+    if (old) say("frames stamped by the send clock (%s)", STAMP_OLD);
+    if (!start_rate) start_rate = rate_mbit;
+    long r = trial_value(TRIAL_RATE, start_rate), b = trial_value(TRIAL_BURST, BURST_US / 1000), nv = trial_value(TRIAL_NICE, SEND_NICE);
+    rate_mbit = r >= 4 && r <= 200 ? (unsigned)r : start_rate;
+    burst_us = b >= 1 && b <= 100 ? (uint64_t)b * 1000 : BURST_US;
+    if (nv >= -15 && nv <= 0) setpriority(PRIO_PROCESS, 0, (int)nv);
+    say("sending paced to %u Mbit/s with %llu ms of credit, nice %d (asked %ld)", rate_mbit, (unsigned long long)(burst_us / 1000), getpriority(PRIO_PROCESS, 0), nv);
+    memset(&st, 0, sizeof st); last_send_end = 0;
     if (rewind_on_start && !rewind_to_key(&video_ring)) say("starting at the last key frame");
     else { resync(&video_ring); ss.need_key = 1; say("waiting for the next key frame"); }
 }
@@ -249,9 +272,23 @@ static int split_nals(const uint8_t *b, uint32_t n, struct nal *out, int max)
 static void pace(uint32_t bytes)
 {
     uint64_t now = now_us();
-    if (pace_us + BURST_US < now) pace_us = now - BURST_US;
+    if (pace_us + burst_us < now) pace_us = now - burst_us;
     pace_us += (uint64_t)bytes * 8 / rate_mbit;
-    if (pace_us > now) usleep((useconds_t)(pace_us - now));
+    if (pace_us > now) {
+        usleep((useconds_t)(pace_us - now));
+        uint64_t slept = now_us() - now;
+        st.sleeps++; if (slept > st.sleep_us) st.sleep_us = slept;
+    }
+}
+
+/* A whole number from a trial switch file, or def when there is none. */
+static long trial_value(const char *path, long def)
+{
+    char b[24] = ""; FILE *f = fopen(path, "r");
+    if (!f) return def;
+    int ok = fgets(b, sizeof b, f) != NULL; fclose(f);
+    char *end; long v = strtol(b, &end, 10);
+    return ok && end != b ? v : def;
 }
 
 static void send_rtp(struct stream *st, uint32_t ts, int marker, const uint8_t *hdr, uint32_t hl, const uint8_t *payload, uint32_t len)
@@ -286,7 +323,12 @@ static uint32_t frame_ts(uint64_t pts)
     if (use_pts) return (uint32_t)(pts * 90);
     uint64_t now = now_us();
     if (!ss.have_clock) { ss.have_clock = 1; ss.clock_us = now; ss.ticks = 0; }
-    else { uint32_t t = (uint32_t)((now - ss.clock_us) * 9 / 100); ss.ticks = t > ss.ticks + 1 ? t : ss.ticks + 1; }
+    else {
+        uint32_t wall = (uint32_t)((now - ss.clock_us) * 9 / 100);
+        ss.ticks = stamp_next(ss.ticks, ss.last_pts, pts, wall, ss.ahead, ss.behind);
+        if ((int32_t)(wall - ss.ticks) > (int32_t)(ss.late_ms * 90)) ss.late_ms = (wall - ss.ticks) / 90;
+    }
+    ss.last_pts = pts;
     return ss.ts_base + ss.ticks;
 }
 
@@ -302,7 +344,13 @@ static void send_frame(uint32_t len, uint64_t pts)
         ss.need_key = 0;
     }
     uint32_t ts = frame_ts(pts);
+    uint64_t t0 = now_us(); unsigned sleeps0 = st.sleeps; int key = 0;
+    for (int i = 0; i < count; i++) { int t = (nals[i].p[0] >> 1) & 0x3f; if (t >= 16 && t <= 21) key = 1; }
     for (int i = 0; i < count; i++) if (nals[i].len >= 2) send_nal(&nals[i], ts, i == count - 1);
+    uint64_t took = now_us() - t0;
+    st.sent_us += took;
+    if (took > st.frame_us) st.frame_us = took;
+    if (key && took > st.key_us) { st.key_us = took; st.key_kib = len / 1024; st.key_sleeps = st.sleeps - sleeps0; }
     ss.v.last_ts = ts; ss.v.ntp_last = ntp_now(); ss.frames++;
 }
 
@@ -321,8 +369,12 @@ static void send_sr(struct stream *st)
 {
     if (!st->ntp_last) return;
     uint8_t p[28 + 16] = { 0x80, 200, 0, 6 };
-    put32(p + 4, st->ssrc); put32(p + 8, (uint32_t)(st->ntp_last >> 32)); put32(p + 12, (uint32_t)st->ntp_last);
-    put32(p + 16, st->last_ts); put32(p + 20, st->packets); put32(p + 24, st->octets);
+    uint64_t ntp = st->ntp_last; uint32_t ts = st->last_ts;
+    if (st == &ss.v && ss.behind && !use_pts) {             /* a late frame's stamp is not the time it left */
+        ntp = ntp_now(); ts = ss.ts_base + (uint32_t)((now_us() - ss.clock_us) * 9 / 100);
+    }
+    put32(p + 4, st->ssrc); put32(p + 8, (uint32_t)(ntp >> 32)); put32(p + 12, (uint32_t)ntp);
+    put32(p + 16, ts); put32(p + 20, st->packets); put32(p + 24, st->octets);
     uint32_t n = srtcp_protect(st->srtp, p, 28);
     if (sendto(st->fd, p, n, 0, (struct sockaddr *)&st->to, sizeof st->to) < 0) st->errors++;
 }
@@ -362,6 +414,7 @@ static void from_phone(int fd)
         uint32_t len = ss.ready && rtcp ? srtcp_unprotect(st->srtp, b, (uint32_t)n) : 0;
         if (!len) { st->rx_bad++; continue; }
         ss.last_rx_us = now_us();
+        if (st == &ss.v) viewer_rtcp(&ss.seen, b, len, 90000);
         for (uint32_t i = 0; i + 4 <= len; i += 4 * (((uint32_t)b[i + 2] << 8 | b[i + 3]) + 1)) {
             if (b[i + 1] >= 200 && b[i + 1] <= 207) {
                 if (!st->rx_types[b[i + 1] - 200]++ && b[i + 1] != 201)
@@ -380,6 +433,15 @@ static void stats(void)
         secs, ss.frames, secs > 0 ? (ss.v.bytes + ss.a.bytes) * 8 / secs / 1000 : 0, ss.audio_frames, ss.v.errors + ss.a.errors,
         ss.v.rx_types[1], ss.v.rx_types[3], ss.v.rx_types[5], ss.v.rx_types[6], ss.a.rx_types[1], ss.v.rx_bad + ss.a.rx_bad,
         video_ring.resyncs, audio_ring.resyncs);
+    say("%.0f s: the phone reports %u%% lost at worst, %u packets lost in all, jitter %u ms; it asks for %u kbit/s at most (lowest %u), "
+        "for %u packets again in %u requests, for a key frame %u times (PLI) and %u (FIR); frames stamped up to %u ms behind the clock",
+        secs, ss.seen.lost_worst, ss.seen.lost_total, ss.seen.jitter_ms, ss.seen.ask_kbit, ss.seen.ask_kbit_min,
+        ss.seen.nack_packets, ss.seen.nacks, ss.seen.pli, ss.seen.fir, ss.late_ms);
+    say("%.0f s: longest key frame %u KiB took %llu ms with %u sleeps; longest frame %llu ms; longest sleep %llu ms (%u in all); "
+        "longest pass of the loop without sending %llu ms; %.0f%% of the time spent sending",
+        secs, st.key_kib, (unsigned long long)(st.key_us / 1000), st.key_sleeps, (unsigned long long)(st.frame_us / 1000),
+        (unsigned long long)(st.sleep_us / 1000), st.sleeps, (unsigned long long)(st.pass_us / 1000), st.sent_us / 10.0 / STATS_MS);
+    ss.seen.lost_worst = 0; ss.late_ms = 0; memset(&st, 0, sizeof st);
     ss.last_stats_us = now;
 }
 
@@ -442,7 +504,7 @@ static void rec_cleanup(void)
  * Fills chain[] newest first and returns how many. */
 static uint32_t recent(const struct ring *r, uint32_t *chain, uint32_t max)
 {
-    uint32_t head = rd32(r->seg), newest = r->entries, n = 0, total = 0;
+    uint32_t head = ring_head(r), newest = r->entries, n = 0, total = 0;
     uint64_t best = 0;
     for (uint32_t i = 0; i < r->entries; i++) {
         const uint8_t *e = entry(r, i);
@@ -469,7 +531,7 @@ static uint64_t entry_pts(const struct ring *r, uint32_t i) { const uint8_t *e =
 /* Point the reader at entry i. */
 static void ring_at(struct ring *r, uint32_t i)
 {
-    r->idx = i; r->expect = rd32(entry(r, i) + 4); r->synced = 1; r->stalls = 0;
+    r->idx = i; r->expect = rd32(entry(r, i) + 4); r->synced = 1; r->copy_failures = r->stalls = 0;
 }
 
 static struct routes routes;
@@ -1212,6 +1274,7 @@ int main(int argc, char **argv)
     control_fd = udp(INADDR_LOOPBACK, base); video_fd = udp(INADDR_ANY, base + 1); audio_fd = udp(INADDR_ANY, base + 3);
     rec_cleanup();
     signal(SIGTERM, on_signal); signal(SIGINT, on_signal);
+    setpriority(PRIO_PROCESS, 0, SEND_NICE);                  /* for the away route and recordings too */
     say("hk3tx ready: control 127.0.0.1:%u, video %u, audio %u, ring of %u bytes, audio buffer %s", base, base + 1, base + 3,
         video_ring.ring_size, have_audio_ring ? "attached" : "none");
     uint64_t pinned_at = 0;
@@ -1296,11 +1359,18 @@ int main(int argc, char **argv)
         keep_ip();
         if (rec.on) rec_poll();
         uint64_t now = now_us();
-        if (pin && now - pinned_at >= 60000000) { pinned_at = now; pin_tick(say); }   /* also at the first pass */
+        if (pin && now - pinned_at >= 60000000) {                                 /* also at the first pass */
+            pinned_at = now; pin_tick(say);
+            uint64_t took = now_us() - now;
+            if (ss.playing && took > 20000) say("locking code in memory held the loop for %llu ms", (unsigned long long)(took / 1000));
+        }
         if (ss.ready && !ss.playing && now - ss.setup_us > SETUP_MS * 1000ull) stop("no start command");
         if (!ss.playing || waiting_key) continue;
         uint32_t type, len; uint64_t pts;
-        while ((len = next_frame(&video_ring, &type, &pts))) if (IS_VIDEO(type) && pts >= first_key) send_frame(len, pts);
+        { uint64_t at = now_us();
+          if (last_send_end && at - last_send_end > st.pass_us) st.pass_us = at - last_send_end;
+          while ((len = next_frame(&video_ring, &type, &pts))) if (IS_VIDEO(type) && pts >= first_key) send_frame(len, pts);
+          last_send_end = now_us(); }
         if (ss.audio_on) while ((len = next_frame(&audio_ring, &type, &pts))) if (type == AUDIO_TYPE && pts >= audio_floor) send_audio(len, pts);
         now = now_us();
         if (now - ss.last_sr_us >= SR_MS * 1000ull) { send_sr(&ss.v); if (ss.audio_on) send_sr(&ss.a); ss.last_sr_us = now; }

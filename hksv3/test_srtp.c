@@ -1,12 +1,191 @@
 /* Checks srtp.h against published test vectors: FIPS-197 (AES), FIPS 180 (SHA-1), RFC 2202
  * (HMAC-SHA1), RFC 3711 appendix B (AES counter mode and SRTP key derivation) and libsrtp's
- * known-answer SRTP and SRTCP packets.
- *     cc -O2 -o /tmp/test_srtp hksv3/test_srtp.c && /tmp/test_srtp */
+ * known-answer SRTP and SRTCP packets, and against the byte-wise code srtp.h used before.
+ *     cc -O2 -o /tmp/test_srtp hksv3/test_srtp.c && /tmp/test_srtp [bench] */
 #include <stdio.h>
 #include <stdlib.h>
+#include <time.h>
 #include "srtp.h"
 
 static int failures;
+
+/* ---- the byte-wise AES, SHA-1 and SRTP protect srtp.h had before, as a reference ---- */
+struct aes_old { uint8_t rk[176]; };
+static void aes_old_init(struct aes_old *a, const uint8_t key[16])
+{
+    uint8_t rcon = 1;
+    memcpy(a->rk, key, 16);
+    for (int i = 16; i < 176; i += 4) {
+        uint8_t t[4] = { a->rk[i - 4], a->rk[i - 3], a->rk[i - 2], a->rk[i - 1] };
+        if (i % 16 == 0) {
+            uint8_t u = t[0];
+            t[0] = aes_sbox[t[1]] ^ rcon; t[1] = aes_sbox[t[2]]; t[2] = aes_sbox[t[3]]; t[3] = aes_sbox[u];
+            rcon = (uint8_t)(rcon << 1 ^ (rcon & 0x80 ? 0x1b : 0));
+        }
+        for (int j = 0; j < 4; j++) a->rk[i + j] = a->rk[i - 16 + j] ^ t[j];
+    }
+}
+static uint8_t xtime(uint8_t x) { return (uint8_t)(x << 1 ^ (x & 0x80 ? 0x1b : 0)); }
+static void aes_old_block(const struct aes_old *a, const uint8_t in[16], uint8_t out[16])
+{
+    uint8_t s[16];
+    for (int i = 0; i < 16; i++) s[i] = in[i] ^ a->rk[i];
+    for (int round = 1; round <= 10; round++) {
+        uint8_t t[16];
+        for (int i = 0; i < 16; i++) t[i] = aes_sbox[s[(i + 4 * (i % 4)) % 16]];
+        if (round < 10)
+            for (int c = 0; c < 4; c++) {
+                uint8_t *m = t + 4 * c, a0 = m[0], a1 = m[1], a2 = m[2], a3 = m[3], all = a0 ^ a1 ^ a2 ^ a3;
+                m[0] ^= all ^ xtime(a0 ^ a1); m[1] ^= all ^ xtime(a1 ^ a2);
+                m[2] ^= all ^ xtime(a2 ^ a3); m[3] ^= all ^ xtime(a3 ^ a0);
+            }
+        for (int i = 0; i < 16; i++) s[i] = t[i] ^ a->rk[16 * round + i];
+    }
+    memcpy(out, s, 16);
+}
+static void aes_old_ctr(const struct aes_old *a, const uint8_t iv[16], uint8_t *data, uint32_t n)
+{
+    uint8_t ctr[16], ks[16];
+    memcpy(ctr, iv, 16);
+    for (uint32_t off = 0; off < n; off += 16) {
+        aes_old_block(a, ctr, ks);
+        for (uint32_t i = 0; i < 16 && off + i < n; i++) data[off + i] ^= ks[i];
+        for (int i = 15; i >= 0 && !++ctr[i]; i--) ;
+    }
+}
+static void sha1_old_add(struct sha1 *s, const uint8_t *p, uint32_t n)
+{
+    while (n) {
+        uint32_t at = (uint32_t)(s->len % 64), take = 64 - at < n ? 64 - at : n;
+        memcpy(s->buf + at, p, take); s->len += take; p += take; n -= take;
+        if (s->len % 64 == 0) sha1_block(s, s->buf);
+    }
+}
+static void sha1_old_end(struct sha1 *s, uint8_t out[20])
+{
+    uint64_t bits = s->len * 8; uint8_t pad = 0x80, z = 0, l[8];
+    sha1_old_add(s, &pad, 1);
+    while (s->len % 64 != 56) sha1_old_add(s, &z, 1);
+    for (int i = 0; i < 8; i++) l[i] = (uint8_t)(bits >> (56 - 8 * i));
+    sha1_old_add(s, l, 8);
+    for (int i = 0; i < 20; i++) out[i] = (uint8_t)(s->h[i / 4] >> (24 - 8 * (i % 4)));
+}
+/* The old sha1_block, with its branches inside the loop. */
+static void sha1_old_block(uint32_t h[5], const uint8_t *p)
+{
+    uint32_t w[80], a = h[0], b = h[1], c = h[2], d = h[3], e = h[4];
+    for (int i = 0; i < 16; i++) w[i] = (uint32_t)p[4 * i] << 24 | p[4 * i + 1] << 16 | p[4 * i + 2] << 8 | p[4 * i + 3];
+    for (int i = 16; i < 80; i++) w[i] = rol(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+    for (int i = 0; i < 80; i++) {
+        uint32_t f, k;
+        if (i < 20) { f = (b & c) | (~b & d); k = 0x5a827999; }
+        else if (i < 40) { f = b ^ c ^ d; k = 0x6ed9eba1; }
+        else if (i < 60) { f = (b & c) | (b & d) | (c & d); k = 0x8f1bbcdc; }
+        else { f = b ^ c ^ d; k = 0xca62c1d6; }
+        uint32_t t = rol(a, 5) + f + e + k + w[i];
+        e = d; d = c; c = rol(b, 30); b = a; a = t;
+    }
+    h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e;
+}
+struct old_keys { struct aes_old cipher; struct sha1 inner, outer; uint8_t salt[14]; };
+static void old_derive(const uint8_t mk[16], const uint8_t ms[14], uint8_t label, uint8_t *out, uint32_t n)
+{
+    struct aes_old a; uint8_t iv[16] = { 0 };
+    aes_old_init(&a, mk); memcpy(iv, ms, 14); iv[7] ^= label; memset(out, 0, n); aes_old_ctr(&a, iv, out, n);
+}
+static void old_keys_init(struct old_keys *k, const uint8_t mk[16], const uint8_t ms[14], uint8_t base)
+{
+    uint8_t e[16], s[20], ip[64] = { 0 }, op[64] = { 0 };
+    old_derive(mk, ms, base, e, 16); aes_old_init(&k->cipher, e);
+    old_derive(mk, ms, base + 1, s, 20);
+    for (int i = 0; i < 64; i++) { ip[i] = (uint8_t)((i < 20 ? s[i] : 0) ^ 0x36); op[i] = (uint8_t)((i < 20 ? s[i] : 0) ^ 0x5c); }
+    sha1_init(&k->inner); sha1_old_add(&k->inner, ip, 64); sha1_init(&k->outer); sha1_old_add(&k->outer, op, 64);
+    old_derive(mk, ms, base + 2, k->salt, 14);
+}
+static void old_tag(const struct old_keys *k, const uint8_t *a, uint32_t an, const uint8_t *b, uint32_t bn, uint8_t out[20])
+{
+    struct sha1 s = k->inner; uint8_t in[20];
+    sha1_old_add(&s, a, an); if (bn) sha1_old_add(&s, b, bn); sha1_old_end(&s, in);
+    s = k->outer; sha1_old_add(&s, in, 20); sha1_old_end(&s, out);
+}
+static uint32_t old_protect(const struct old_keys *k, uint8_t *buf, uint32_t n)   /* roc 0 */
+{
+    uint32_t hl = 12 + 4 * (buf[0] & 0x0f), ssrc = (uint32_t)buf[8] << 24 | buf[9] << 16 | buf[10] << 8 | buf[11];
+    uint16_t seq = (uint16_t)(buf[2] << 8 | buf[3]);
+    uint8_t iv[16], tag[20], roc[4] = { 0 };
+    srtp_iv(iv, k->salt, ssrc, seq); aes_old_ctr(&k->cipher, iv, buf + hl, n - hl);
+    old_tag(k, buf, n, roc, 4, tag); memcpy(buf + n, tag, 10);
+    return n + 10;
+}
+static uint32_t old_rtcp_protect(const struct old_keys *k, uint32_t index, uint8_t *buf, uint32_t n)
+{
+    uint32_t ssrc = (uint32_t)buf[4] << 24 | buf[5] << 16 | buf[6] << 8 | buf[7];
+    uint8_t iv[16], tag[20];
+    srtp_iv(iv, k->salt, ssrc, index); aes_old_ctr(&k->cipher, iv, buf + 8, n - 8);
+    buf[n] = (uint8_t)(0x80 | index >> 24); buf[n + 1] = (uint8_t)(index >> 16); buf[n + 2] = (uint8_t)(index >> 8); buf[n + 3] = (uint8_t)index;
+    old_tag(k, buf, n + 4, 0, 0, tag); memcpy(buf + n + 4, tag, 10);
+    return n + 14;
+}
+
+static uint64_t rng = 0x9e3779b97f4a7c15u;
+static uint32_t rnd(void) { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return (uint32_t)rng; }
+static void fill(uint8_t *p, uint32_t n) { for (uint32_t i = 0; i < n; i++) p[i] = (uint8_t)rnd(); }
+
+/* The new code against the old on random keys, blocks, packets of every length to 1500 and unaligned buffers. */
+static void against_old(void)
+{
+    int bad = 0;
+    for (int i = 0; i < 2000; i++) {
+        uint8_t k[16], in[16], a1[16], a2[16]; struct aes a; struct aes_old o;
+        fill(k, 16); fill(in, 16); aes_init(&a, k); aes_old_init(&o, k);
+        aes_block(&a, in, a1); aes_old_block(&o, in, a2);
+        bad += !!memcmp(a1, a2, 16);
+    }
+    printf("%s AES matches the byte-wise AES on 2000 random keys and blocks\n", bad ? "FAIL" : "ok  "); failures += bad;
+    bad = 0;
+    for (int i = 0; i < 300; i++) {                         /* SHA-1 fed in random pieces, against the old feeding */
+        static uint8_t m[3000]; uint32_t n = rnd() % sizeof m; uint8_t d1[20], d2[20]; struct sha1 s1, s2;
+        fill(m, n); sha1_init(&s1); sha1_init(&s2);
+        for (uint32_t at = 0; at < n;) { uint32_t take = rnd() % 150; if (take > n - at) take = n - at; sha1_add(&s1, m + at, take); at += take; }
+        sha1_old_add(&s2, m, n); sha1_old_end(&s2, d2); sha1_end(&s1, d1);
+        uint32_t h[5] = { 0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0 };
+        if (n >= 64) { sha1_old_block(h, m); struct sha1 t; sha1_init(&t); sha1_block(&t, m); bad += !!memcmp(h, t.h, sizeof h); }
+        bad += !!memcmp(d1, d2, 20);
+    }
+    printf("%s SHA-1 matches the old one on 300 random messages fed in pieces\n", bad ? "FAIL" : "ok  "); failures += bad;
+    bad = 0;
+    static uint8_t p1[1600 + 3], p2[1600 + 3];
+    for (uint32_t len = 1; len <= 1500; len++) {
+        uint8_t mk[16], ms[14]; fill(mk, 16); fill(ms, 14);
+        struct srtp s; struct old_keys ok, okc; srtp_init(&s, mk, ms); old_keys_init(&ok, mk, ms, 0); old_keys_init(&okc, mk, ms, 3);
+        uint32_t off = len % 4, n = len < 12 ? 12 : len;    /* an RTP packet needs its 12-byte header */
+        uint8_t *a = p1 + off, *b = p2 + off;
+        fill(a, n); a[0] = (uint8_t)(0x80 | (rnd() % 3 == 0 && n >= 24 ? 2 : 0)); memcpy(b, a, n);
+        uint32_t r1 = srtp_protect(&s, a, n), r2 = old_protect(&ok, b, n);
+        bad += r1 != r2 || memcmp(a, b, r1);
+        uint32_t m = len < 8 ? 8 : len, idx = rnd() & 0x7fffffff;
+        fill(a, m); memcpy(b, a, m); s.rtcp_index = idx;
+        r1 = srtcp_protect(&s, a, m); r2 = old_rtcp_protect(&okc, idx, b, m);
+        bad += r1 != r2 || memcmp(a, b, r1);
+    }
+    printf("%s SRTP and SRTCP match the byte-wise code byte for byte, lengths 1 to 1500\n", bad ? "FAIL" : "ok  "); failures += bad;
+}
+
+static double now_s(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
+static void bench(void)
+{
+    uint8_t mk[16], ms[14], pkt[1200 + 10]; fill(mk, 16); fill(ms, 14);
+    struct srtp s; struct old_keys ok; srtp_init(&s, mk, ms); old_keys_init(&ok, mk, ms, 0);
+    const uint32_t n = 1190, reps = 20000; volatile uint32_t sink = 0;
+    fill(pkt, n); pkt[0] = 0x80;
+    double t0 = now_s();
+    for (uint32_t i = 0; i < reps; i++) sink += srtp_protect(&s, pkt, n);
+    double t1 = now_s();
+    for (uint32_t i = 0; i < reps / 4; i++) sink += old_protect(&ok, pkt, n);
+    double t2 = now_s();
+    double nw = (t1 - t0) / reps / n * 1e9, od = (t2 - t1) / (reps / 4) / n * 1e9;
+    printf("srtp_protect on %u-byte packets: new %.2f ns/byte, old %.2f ns/byte, %.1fx (sink %u)\n", n, nw, od, od / nw, sink);
+}
 
 static void unhex(const char *h, uint8_t *out) { for (; h[0] && h[1]; h += 2) sscanf(h, "%2hhx", out++); }
 static void check(const char *name, const uint8_t *got, const char *want_hex)
@@ -18,8 +197,9 @@ static void check(const char *name, const uint8_t *got, const char *want_hex)
     if (!ok) { failures++; printf("     got  "); for (size_t i = 0; i < n; i++) printf("%02x", got[i]); printf("\n     want %s\n", want_hex); }
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    if (argc > 1 && !strcmp(argv[1], "bench")) { bench(); return 0; }
     uint8_t k[16], b[64], out[20];
     struct aes a;
 
@@ -141,6 +321,7 @@ int main(void)
         len = srtp_protect(&txc, pkt, 16);
         if (srtp_unprotect(&txc, pkt, len) != (pad && pad <= 4 ? 16 - pad : 0)) failures++;
     }
+    against_old();
     printf(failures ? "%d failed\n" : "all passed\n", failures);
     return failures != 0;
 }
