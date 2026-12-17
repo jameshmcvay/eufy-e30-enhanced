@@ -196,12 +196,27 @@ Ten minutes after the restart `./e30ctl status e30` should show
 recording and HomeKit lines. `./e30ctl rtsp e30 --reveal --url-only` prints the
 stream address.
 
+The recorders keep 1.5 GiB free on the card and delete only their own clips
+to make room. If the status says the card has too little free, the card is
+holding Eufy's own recordings from before the install: the `.zxvideo` files
+under `Camera00`. This deletes them for good, and leaves the files at the top
+of the card alone:
+
+```sh
+tools/ssh.sh 'find /media/mmcblk0p1/Camera00 -name "*.zxvideo" -exec rm {} \;'
+./e30ctl reboot e30 --apply
+```
+
 ## 8. Your router
 
 The camera's own blocks stop Eufy's updater and cloud API. Its P2P and WebRTC
 connections use fixed server addresses, so only your router can stop those.
 Block the camera's internet traffic there and allow NTP (UDP port 123), or the
 clock drifts.
+
+With 4K in Apple Home (step 9), live view away from home reaches your phone
+through Apple's relay. Allow the camera UDP ports 3478 to 3497 out to
+17.0.0.0/8 as well, or that view does not connect.
 
 ## 9. 4K in Apple Home (optional)
 
@@ -224,7 +239,9 @@ Save any clips you want to keep before removing it.
 Check the existing pairing first. If Home already shows the new services,
 keep it. If you need to re-add the camera, save wanted clips first.
 Removing the camera deletes its Home clips. Add it again with the HomeKit
-code on its label.
+code on its label, then restart it once more with `./e30ctl reboot e30 --apply`:
+channel 0 goes to 4K only on a boot that starts paired. If Home shows an
+error when you turn recording on, remove the camera and add it again.
 
 - Talk plays through the camera's speaker for anyone in your home who holds
   Talk. `./e30ctl talk e30 off --apply` and a reboot keep the speaker silent.

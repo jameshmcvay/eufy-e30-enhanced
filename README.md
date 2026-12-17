@@ -21,7 +21,7 @@ gets the 4K picture too:
 | RTSP | H.264 only, hidden once HomeKit is paired | 4K H.265 with AAC-LC audio, password protected, alongside HomeKit |
 | SD card recording | Eufy's partly encrypted format | Plain MP4 that any player opens: 30-second continuous clips and a clip around every motion event |
 | Firmware updates | Installed by Eufy | Refused on the camera |
-| Eufy cloud | Always connected | API blocked; runs on your LAN with the internet blocked (NTP aside) |
+| Eufy cloud | Always connected | API and updater blocked on the camera. Block it at your router as well ([step 8](docs/INSTALL.md#8-your-router)) and it keeps running on your LAN |
 
 It is controlled from your Mac with `./e30ctl`: status, the RTSP address,
 recording settings, downloading clips, measuring the stream and updates, each
@@ -87,6 +87,9 @@ clip, not proof that Apple stores every clip at that size.
   unusable. Make the full backup in the install guide before anything else.
 - Once the cloud names are blocked, the Eufy app reaches the camera only
   from the same network. Add it to Apple Home before you start.
+- 4K needs the camera paired with Apple Home, for RTSP too. Unpaired, the
+  camera's app runs its main stream below 4K (1080p or 2304x1296 on the
+  cameras seen so far).
 - Recovery mode has never been booted. Factory mode over USB is the tested way
   back.
 - It needs an Apple Silicon Mac: the build uses a pinned zig toolchain for
@@ -172,12 +175,20 @@ it.
 - Eufy's person and cry detection is replaced by a stand-in to save memory.
   Apple Home still detects people from the motion events.
 - A power cut loses the clip being written.
+- The SD recorders keep 1.5 GiB free on the card and delete only their own
+  clips to make room. Eufy's own recordings from before the install stay
+  until you delete them, and on a small card they can leave too little room
+  to record. `./e30ctl status e30` says so; step 7 of the install guide has
+  the fix.
+- 4K mode has not been tested without an SD card in the camera.
 - If Home's live view is open while the camera boots, AAC-LC audio on RTSP and
   in the clips starts when the view closes. Clips recorded until then have
   video only.
 - P2P and WebRTC to Eufy are stopped only by blocking the camera at your
   router. With that block on, the camera's free memory settles lower (about
-  34 MiB against 45 MiB), which it has run with for days.
+  34 MiB against 45 MiB), which it has run with for days. In 4K mode the
+  block has to let the camera reach Apple's relay, or live view away from
+  home does not connect (step 8 of the install guide).
 
 ## Licence
 

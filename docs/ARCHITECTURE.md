@@ -161,7 +161,9 @@ the saved rate, the audio pipe loaded, RTSP listening on 8554 when Wi-Fi has
 an address, the motion listener running, and the current clip growing when
 the card is mounted. With `homekit=4k`, `hk3tx` running with the recorder's
 buffer attached and `homekit` started with `hk3.so`. ONVIF not listening is
-noted in the status and does not fail the boot. A camera not paired with HomeKit keeps channel 0 at 1080p; that
+noted in the status and does not fail the boot, and nor does a card with too
+little free space for the recorder, which the status names. A camera not paired with HomeKit keeps channel 0 as the
+app runs it, H.265 below 4K (1080p here, 2304x1296 on another camera); that
 boot counts as healthy and says so, and 4K follows on a paired boot. An audio load that is waiting for a HomeKit live view to
 close counts as healthy, and the status says so.
 

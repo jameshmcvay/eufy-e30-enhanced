@@ -34,7 +34,8 @@ def setup(uptime='8.25', settings=None, data=True, card=True, credentials=True):
            f'case "$*" in *--verify*) [ ! -f {t}/verify-fail ] ;; *updater*) true ;; *recstop*) true ;; *) [ ! -f {t}/patch-fail ] ;; esac\n')
     script(s / 'uhd/uhd.sh', f'echo "uhd $*" >> {calls}\n'
            f'[ -f {t}/uhd-unpaired ] && echo "HomeKit is not paired: channel 0 stays as the app runs it until a paired boot"\n[ ! -f {t}/uhd-fail ]\n')
-    script(s / 'start-rec.sh', f'echo "rec $*" >> {calls}\necho "e30_rec: {t}/clip.mp4  H.265 3840x2160 + AAC-LC"\n'
+    script(s / 'start-rec.sh', f'echo "rec $*" >> {calls}\n[ -f {t}/card-full ] && {{ echo "e30_rec: less than 1536 MiB free, not recording"; exit 0; }}\n'
+           f'[ -f {t}/no-clip ] && exit 0\necho "e30_rec: {t}/clip.mp4  H.265 3840x2160 + AAC-LC"\n'
            f'(i=0; while [ $i -lt 400 ] && [ ! -f {t}/clip-stall ]; do '
            f'case "$(cat {t}/ram/e30/status)" in confirmed*|unhealthy*) break ;; esac; echo data >> {t}/clip.mp4; sleep 0.1; i=$((i + 1)); done) &\n')
     (s / 'recstop').mkdir(); (s / 'updater').mkdir()
@@ -190,6 +191,12 @@ def main():
         check(f'unhealthy when {want}', st == 'unhealthy: ' + want)
     t, state, out, c, st = run(pre=lambda t, s: ((t / 'rtsp-down').touch(), (t / 'wifi-down').touch()))
     check('with Wi-Fi down RTSP cannot be judged, so it does not count against the boot', st == 'confirmed; Wi-Fi has no address, RTSP not checked')
+    t, state, out, c, st = run(pre=lambda t, s: (t / 'card-full').touch())
+    check('a card short of space: the boot is confirmed and the status says why nothing is recorded',
+          st == 'confirmed; the card has less than 1536 MiB free and the recorder deletes only its own clips, so it is not recording'
+          and not (state / 'boot-pending').exists())
+    t, state, out, c, st = run(pre=lambda t, s: (t / 'no-clip').touch())
+    check('no clip and no word about space is still unhealthy', st == 'unhealthy: the recorder has not opened a clip')
 
     t, state, out, c, st = run(pre=lambda t, s: (t / 'restart-after-audio').touch())
     check('the app restarting between steps stops the sequence', st.startswith('unhealthy: a start step failed') and 'the app restarted, stopping' in st
@@ -219,6 +226,23 @@ def main():
     check('no saved state at all: the defaults run without markers, RTSP waits for credentials, recorders wait for the card',
           'saved state: none' in out and 'no RTSP credentials' in out and f'rec {t}/sys/bin ' in c and st == 'confirmed; card not mounted, recorder not checked'
           and not list((t / 'card').iterdir()))
+
+    # uhd.sh: what it makes of the app's stream 0 settings (codec, width, height), from a made-up memory
+    def uhd(codec, width, height):
+        t = Path(tempfile.mkdtemp(prefix='e30u-', dir=os.environ.get('TMPDIR', '/tmp'))); b = t / 'bin'
+        script(b / 'pidof', 'echo 554\n'); (t / 'proc/554').mkdir(parents=True); mem = t / 'proc/554/mem'
+        with mem.open('wb') as f:
+            for at, v in ((0xb26e1c, codec), (0xb26e24, width), (0xb26e28, height)): f.seek(at); f.write(v.to_bytes(4, 'little'))
+        before = mem.read_bytes()
+        r = subprocess.run(['sh', str(REPO / 'image/uhd/uhd.sh'), str(t / 'none')], capture_output=True, text=True,
+                           env=dict(os.environ, E30_PATH=f'{b}:/usr/bin:/bin', E30_PROC=str(t / 'proc')))
+        return r.returncode, r.stdout.strip(), mem.read_bytes() == before
+    check('4K step: unpaired at 1080p H.265 is named as unpaired and left alone',
+          uhd(1, 1920, 1080) == (0, 'HomeKit is not paired (stream 0: 1 1920 1080): channel 0 stays as the app runs it until a paired boot', True))
+    check('4K step: unpaired at 2304x1296 H.265, as on another camera, is unpaired too',
+          uhd(1, 2304, 1296) == (0, 'HomeKit is not paired (stream 0: 1 2304 1296): channel 0 stays as the app runs it until a paired boot', True))
+    check('4K step: another H.264 state does nothing and names what it found',
+          uhd(0, 2304, 1296) == (0, 'stream 0 not in HomeKit-mode state (0 2304 1296), nothing done', True))
 
     # cloud.sh: the hosts file it would mount, and only when the setting asks for it
     t = Path(tempfile.mkdtemp(prefix='e30c-', dir=os.environ.get('TMPDIR', '/tmp'))); (t / 'hosts').write_text('127.0.0.1\tlocalhost\n'); (t / 'mounts').write_text('rootfs / rootfs rw 0 0\n')

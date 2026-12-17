@@ -73,10 +73,16 @@ check() {
     if ran events; then pidof e30_motion > /dev/null || { why="the motion listener is not running"; return 1; }; fi
     if ran rec && [ "$(setting clips both)" != events ] && [ "$(setting retention oldest)" != off ]; then
         if mounted; then
-            f=$(last_clip "$ram/e30-rec.log"); [ -n "$f" ] || { why="the recorder has not opened a clip"; return 1; }
-            a=$(wc -c < "$f" 2>/dev/null); sleep "${E30_GROW_S:-4}"
-            if [ "$(last_clip "$ram/e30-rec.log")" = "$f" ]; then       # a new clip in between is as good as growth
-                b=$(wc -c < "$f" 2>/dev/null); [ "${b:-0}" -gt "${a:-0}" ] || { why="the clip being recorded is not growing"; return 1; }
+            f=$(last_clip "$ram/e30-rec.log")
+            low=$(sed -n 's/^e30_rec: less than \([0-9]*\) MiB free, not recording$/\1/p' "$ram/e30-rec.log" 2>/dev/null | sed -n '$p')
+            if [ -z "$f" ] && [ -n "$low" ]; then      # a full card is not the image's fault, so it does not count against the boot
+                notes="$notes; the card has less than $low MiB free and the recorder deletes only its own clips, so it is not recording"
+            else
+                [ -n "$f" ] || { why="the recorder has not opened a clip"; return 1; }
+                a=$(wc -c < "$f" 2>/dev/null); sleep "${E30_GROW_S:-4}"
+                if [ "$(last_clip "$ram/e30-rec.log")" = "$f" ]; then       # a new clip in between is as good as growth
+                    b=$(wc -c < "$f" 2>/dev/null); [ "${b:-0}" -gt "${a:-0}" ] || { why="the clip being recorded is not growing"; return 1; }
+                fi
             fi
         else notes="$notes; card not mounted, recorder not checked"; fi
     fi
